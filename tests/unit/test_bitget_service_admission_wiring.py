@@ -696,6 +696,44 @@ async def test_automated_budget_is_resolved_once_for_legacy_and_durable_admissio
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("durable", [False, True])
+async def test_fixed_margin_leaves_entry_headroom_when_balance_is_the_binding_cap(durable):
+    venue, dispatch = _budget_venue_and_dispatch("1", "10")
+    reservations = Reservations() if durable else None
+    environ = {
+        "BITGET_MAX_MARGIN_PER_TRADE_USDT": "2",
+        "BITGET_MARGIN_MODE_TYPE": "FIXED_USDT",
+        "BITGET_FIXED_MARGIN_USDT": "2",
+        "BITGET_ENTRY_MARGIN_HEADROOM_PCT": "0.05",
+    }
+    preflight = _bitget_dispatch_preflight(venue, environ, reservation_repository=reservations)
+    result = await preflight(dispatch)
+
+    if durable:
+        assert result.submission.planned_margin_usdt == Decimal("0.95")
+        assert reservations.kwargs["planned_margin_usdt"] == Decimal("0.95")
+    else:
+        spec, risk = result
+        assert risk.base_margin_usdt == Decimal("0.95")
+        assert risk.max_auto_margin_usdt == Decimal("0.95")
+
+
+@pytest.mark.asyncio
+async def test_fixed_margin_headroom_does_not_shrink_a_budget_below_the_balance():
+    venue, dispatch = _budget_venue_and_dispatch("10", "10")
+    environ = {
+        "BITGET_MAX_MARGIN_PER_TRADE_USDT": "2",
+        "BITGET_MARGIN_MODE_TYPE": "FIXED_USDT",
+        "BITGET_FIXED_MARGIN_USDT": "2",
+        "BITGET_ENTRY_MARGIN_HEADROOM_PCT": "0.05",
+    }
+    preflight = _bitget_dispatch_preflight(venue, environ, reservation_repository=Reservations())
+    result = await preflight(dispatch)
+
+    assert result.submission.planned_margin_usdt == Decimal("2")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["PERCENTAGE", "FIXED_USDT"])
 @pytest.mark.parametrize("explicit", [False, True])
 async def test_automated_defaults_do_not_change_manual_margin_or_leverage(mode, explicit):

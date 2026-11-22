@@ -157,6 +157,8 @@ services:
       X_ACCOUNTS: ${X_ACCOUNTS:-}
       X_POLL_SECONDS: ${X_POLL_SECONDS:-45}
       X_MEDIA_ROOT: /app/runtime/media
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-m", "fatty_trader.service", "--service", "x-intake", "--check"]
     volumes:
       - health-x-intake:/run/fatty-health/x-intake
       - ./data/media:/app/runtime/media
@@ -295,6 +297,7 @@ services:
       # PLANNED margin: entries are market orders, so fill slippage can push
       # exchange-side realized margin marginally above it.
       BITGET_MAX_MARGIN_PER_TRADE_USDT: ${BITGET_MAX_MARGIN_PER_TRADE_USDT:-1.1}
+      BITGET_ENTRY_MARGIN_HEADROOM_PCT: ${BITGET_ENTRY_MARGIN_HEADROOM_PCT:-0}
       BITGET_MAX_NORMAL_POSITIONS: "5"
       BITGET_LIQUIDATION_BUFFER: "0.10"
     depends_on:

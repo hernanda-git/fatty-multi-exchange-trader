@@ -611,6 +611,7 @@ def _bitget_dispatch_preflight(
     margin_mode_type = environ.get("BITGET_MARGIN_MODE_TYPE", "PERCENTAGE").strip().upper()
     configured_margin_mode = "BITGET_MARGIN_MODE_TYPE" in environ
     fixed_margin_usdt = Decimal(environ.get("BITGET_FIXED_MARGIN_USDT", "1"))
+    entry_margin_headroom_pct = Decimal(environ.get("BITGET_ENTRY_MARGIN_HEADROOM_PCT", "0"))
     allocation_pct = Decimal(environ.get("BITGET_ALLOCATION_PCT", "0.20"))
     default_leverage = int(environ.get("BITGET_DEFAULT_LEVERAGE", "20"))
     max_leverage = int(environ.get("BITGET_MAX_LEVERAGE", "20"))
@@ -691,6 +692,8 @@ def _bitget_dispatch_preflight(
             "BITGET_FIXED_MARGIN_USDT must be positive and within the pinned "
             f"{_LIVE_MAX_MARGIN_PER_TRADE_USDT} USDT cap"
         )
+    if not (Decimal("0") <= entry_margin_headroom_pct < Decimal("0.5")):
+        raise ValueError("BITGET_ENTRY_MARGIN_HEADROOM_PCT must be in [0, 0.5)")
 
     async def preflight(dispatch: Any) -> Any:
         symbol = dispatch.pair_token if hasattr(dispatch, "pair_token") else dispatch
@@ -726,6 +729,15 @@ def _bitget_dispatch_preflight(
                 allocation = account.equity * allocation_pct
             else:
                 allocation = fixed_margin_usdt
+                if entry_margin_headroom_pct > 0:
+                    # A fixed budget that consumes all available margin leaves no
+                    # room for entry fees or slippage; Bitget rejects that order
+                    # as larger than the max open size (40762). Keep the headroom
+                    # only when the fixed budget is capped by the balance.
+                    allocation = min(
+                        allocation,
+                        available_balance * (Decimal("1") - entry_margin_headroom_pct),
+                    )
             allocation = min(allocation, available_balance, max_margin_per_trade)
             sizing_allocation_pct = Decimal("1")
         else:

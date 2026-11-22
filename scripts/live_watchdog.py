@@ -72,7 +72,10 @@ SELECT json_build_object(
     SELECT COALESCE(json_agg(json_build_object(
       'client_order_id',client_order_id,'error',last_error,'state',state)), '[]'::json)
     FROM live_order_intents
+    -- A terminal plan leg keeps its historical reason after the position closes;
+    -- it is not live exposure and must not keep the watchdog degraded forever.
     WHERE exchange='bitget' AND last_error IS NOT NULL
+      AND NOT (state IN ('cancelled','rejected') AND last_error LIKE 'protection-plan-%')
       AND updated_at < now() - interval '5 minutes'),
   'stale_reservations', (
     SELECT count(*) FROM bitget_margin_reservations

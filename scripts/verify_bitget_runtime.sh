@@ -2,7 +2,7 @@
 set -euo pipefail
 
 compose_bin="${COMPOSE_BIN:-docker compose}"
-running_services=(postgres intake analyzer dispatcher-bitget monitor-bitget operator-bot notification-sender source-management console-worker web)
+running_services=(postgres intake x-intake analyzer dispatcher-bitget monitor-bitget operator-bot notification-sender source-management console-worker web)
 completed_services=(migrate init)
 
 printf 'runtime_sha=%s\n' "$(git rev-parse HEAD)"
