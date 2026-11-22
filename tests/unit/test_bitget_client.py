@@ -834,7 +834,7 @@ async def test_explicit_params_and_all_methods() -> None:
 
     assert paths == [
         "/api/v2/mix/market/contracts",
-        "/api/v2/mix/account/bills",
+        "/api/v2/mix/account/bill",
         "/api/v2/mix/account/account",
         "/api/v2/mix/account/set-leverage",
         "/api/v2/mix/account/set-margin-mode",

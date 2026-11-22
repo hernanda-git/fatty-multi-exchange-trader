@@ -370,7 +370,7 @@ class BitgetRestClient:
         margin_coin: str = "USDT",
     ) -> Any:
         return await self._get(
-            "/api/v2/mix/account/bills",
+            "/api/v2/mix/account/bill",
             {"symbol": symbol, "productType": product_type, "marginCoin": margin_coin},
         )
 
