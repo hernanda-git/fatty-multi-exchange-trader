@@ -27,6 +27,8 @@ A message that names several symbols ("$WLD $BTC TP2 booked") yields one instruc
 symbol, deduplicated independently by `(source_message_id, revision, symbol, action)`.
 Collapsing it to a single instruction previously dropped the whole message.
 
+An owned close ("closed my $PUMP long will wait for momentum to settle") is an instruction even when the same line adds the author's next intention. The trailing clause is not a condition on the close; "wait" must not veto a close that already names its position (LIVE 2026-11-23, message #16585, 96 minutes and -1.26 USDT late).
+
 Before any recognized booking TP or CLOSE is executed, stop all bot-owned remaining entry legs for that symbol, including when there is no open position. Use only exact durable ENTRY ownership and client order IDs. Never call symbol-wide cancel-all and never cancel native SL/TP, reduce-only closes, plan protection or unrelated/manual orders to accomplish this.
 
 `cancel_pending_entries(symbol, management_id) -> bool` is the boundary: true means every owned remaining entry leg is proved terminal by provider readback. The entry execution lifecycle durably claims each cancellation before its POST. A repeated claim, crash or ambiguous response uses GET-only reconciliation; no blind cancel POST retry. Missing adapter wiring or an unproved result leaves management `reconciliation-pending`, never successful.

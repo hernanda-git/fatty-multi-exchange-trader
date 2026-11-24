@@ -90,7 +90,12 @@ def looks_like_entry_signal(text: str) -> bool:
 
 _CLOSE = re.compile(
     r"\b(?:close|closed|closing|exit|exited)\b.*\b(?:all|full|position|trade|here|at\s+entry|in\s+(?:small\s+)?profit|in\s+(?:small\s+)?loss|for\s+\d+(?:\.\d+)?R(?:\+)?(?:\s+profit)?)\b"
-    r"|\b(?:close|closed|closing|exit|exited)\s+(?:all\s+|fully\s+)?[$#]?[A-Z0-9]{1,15}\b"
+    r"|\b(?:close|closed|closing|exit|exited)\s+(?:all\s+|fully\s+)?"
+    # "closed my $PUMP long" is the owned form below; a pronoun or article here is
+    # never a ticker, and matching it turned chatter ("closed my laptop, watching
+    # $BTC") into a close instruction for the symbol elsewhere in the message.
+    r"(?!my\b|our\b|the\b|it\b|this\b|that\b|all\b|fully\b)"
+    r"[$#]?[A-Z0-9]{1,15}\b"
     r"|\b(?:fully\s+closed|trade\s+closed)\b",
     re.I,
 )
@@ -107,6 +112,19 @@ _CLOSE_IMPERATIVE = re.compile(
     r"\b(?:close|closed|closing|exit|exited)\b[^\n]{0,20}?"
     r"\b(?:around|near|at)\s+(?:entry|be|breakeven)\b"
     r"|\b(?:close|exit)\s+(?:it|this one|the trade)\b",
+    re.I,
+)
+
+#: A close of a named, owned position: "closed my $PUMP long will wait for
+#: momentum to settle" (LIVE 2026-11-23). The sentence after the close is the
+#: author's next intention, not a condition on it. Like the breakeven imperative
+#: above, this form is matched before the conditional guard so "will wait"
+#: cannot veto a close that already names its symbol.
+_CLOSE_OWNED = re.compile(
+    r"\b(?:close|closed|closing|exit|exited|exiting)\b[^\n]{0,12}?"
+    r"\b(?:my|our|the)\s+"
+    r"(?:[$#][A-Z0-9]{1,15}\b|[A-Z0-9]{1,15}USDT\b)"
+    r"(?:[^\n]{0,16}?\b(?:long|short|position|trade)\b)?",
     re.I,
 )
 
@@ -227,17 +245,27 @@ def parse_source_managements(text: str) -> list[SourceManagement]:
     return [update for update in updates if update is not None]
 
 
+def _owned_close(text: str) -> bool:
+    """A close instruction that names its target, matched before the conditional veto.
+
+    Negations, candle commentary and half/partial closes keep their existing
+    meanings: "don't close my $PUMP long" is not an instruction, "closed half of
+    my $PUMP long" is TP1, and "closed above $PUMP" is candle analysis.
+    """
+    if (
+        _NEGATED_CLOSE.search(text)
+        or _CANDLE_ANALYSIS_CLOSE.search(text)
+        or _HALF_OR_PARTIAL.search(text)
+    ):
+        return False
+    return bool(_CLOSE_IMPERATIVE.search(text) or _CLOSE_OWNED.search(text))
+
+
 def _instruction_for_symbol(text: str, symbol: str) -> SourceManagement | None:
     """The instruction this text gives for one named symbol, if any."""
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
     for line in lines:
-        if (
-            _CLOSE_IMPERATIVE.search(line)
-            and not _NEGATED_CLOSE.search(line)
-            and not _CANDLE_ANALYSIS_CLOSE.search(line)
-            # "closed half at entry" is the TP1 form; it must reach the TP1 branch.
-            and not _HALF_OR_PARTIAL.search(line)
-        ):
+        if _owned_close(line):
             return SourceManagement(symbol=symbol, action=ManagementAction.CLOSE)
         if _CONDITIONAL.search(line):
             continue

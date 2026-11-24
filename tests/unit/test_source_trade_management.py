@@ -361,3 +361,58 @@ def test_rave_close_signal_is_deterministic_management() -> None:
 )
 def test_management_fast_path_never_swallows_entry_announcements(text: str) -> None:
     assert looks_like_entry_signal(text) is True
+
+
+def test_owned_close_with_a_trailing_intention_is_close_management() -> None:
+    """LIVE 2026-11-23 #16585: "closed my $PUMP long will wait for momentum to settle".
+
+    The message names the owned position and then describes the author's next
+    move. The conditional guard treated "will wait" as a condition on the close,
+    so the analyzer logged NO_ACTION and the bot held the position to its own
+    stop 96 minutes later (-1.26 USDT).
+    """
+    text = "closed my $PUMP long will wait for momentum to settle"
+
+    updates = parse_source_managements(text)
+
+    assert len(updates) == 1
+    assert updates[0].symbol == "PUMPUSDT"
+    assert updates[0].action is ManagementAction.CLOSE
+    assert looks_like_entry_signal(text) is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "closed my $WLD long",
+        "I closed my $WLD long",
+        "close my $WLD long now",
+        "closed the $WLD position",
+    ],
+)
+def test_owned_close_without_a_trailing_clause_is_close_management(text: str) -> None:
+    updates = parse_source_managements(text)
+
+    assert len(updates) == 1
+    assert updates[0].symbol == "WLDUSDT"
+    assert updates[0].action is ManagementAction.CLOSE
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "don't close my $PUMP long",
+        "do not close my $PUMP long",
+        "closed my laptop, watching $BTC",
+        "closed my laptop while $BTC pumps",
+    ],
+)
+def test_owned_close_negation_and_chatter_are_not_management(text: str) -> None:
+    assert parse_source_managements(text) == []
+
+
+def test_owned_half_close_still_routes_to_tp1() -> None:
+    updates = parse_source_managements("closed half of my $PUMP long")
+
+    assert len(updates) == 1
+    assert updates[0].action is ManagementAction.TP1_BOOKED
