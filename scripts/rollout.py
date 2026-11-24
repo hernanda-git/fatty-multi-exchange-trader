@@ -52,7 +52,7 @@ ROOT = str(PROJECT_ROOT)
 UV = ROOT + "/runtime/console-ops/uv"
 VENV_PY = ROOT + "/runtime/console-ops-venv/bin/python"
 ENTRY_CAPABLE = ["dispatcher-bitget", "console-worker", "operator-bot", "source-management"]
-READ_ONLY = ["web", "intake", "analyzer", "notification-sender"]
+READ_ONLY = ["web", "intake", "x-intake", "analyzer", "notification-sender"]
 
 FLAT_PROBE = """import asyncio,json,os
 from fatty_trader.exchanges.bitget.client import BitgetRestClient
@@ -325,6 +325,7 @@ def _rollout(args: argparse.Namespace) -> None:
             "SOURCE_REVISION=" + revision,
             "web",
             "intake",
+            "x-intake",
             "analyzer",
             "dispatcher-bitget",
             "monitor-bitget",
