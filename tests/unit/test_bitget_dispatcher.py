@@ -411,7 +411,7 @@ async def test_context_aware_normal_pullback_fails_closed_without_routed_executi
 
 
 @pytest.mark.asyncio
-async def test_context_aware_near_limit_route_is_passed_to_routed_execution() -> None:
+async def test_acknowledged_limit_route_is_not_replaced_at_routed_execution() -> None:
     @dataclass
     class RoutedExecution:
         route: object | None = None
@@ -446,9 +446,9 @@ async def test_context_aware_near_limit_route_is_passed_to_routed_execution() ->
 
     assert result == "filled"
     assert execution.route is not None
-    assert execution.route.mode is EntryMode.FULL_MARKET
-    assert execution.route.market_quantity == Decimal("0.004")
-    assert execution.route.limit_quantity == Decimal("0")
+    assert execution.route.mode is EntryMode.LIMIT_ONLY
+    assert execution.route.market_quantity == Decimal("0")
+    assert execution.route.limit_quantity == Decimal("0.004")
 
 
 @pytest.mark.asyncio

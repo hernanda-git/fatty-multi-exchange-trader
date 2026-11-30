@@ -9,6 +9,14 @@ from enum import StrEnum
 
 _EXPLICIT_SYMBOL = re.compile(r"[$#]([A-Z0-9]{1,15})\b", re.I)
 _FULL_SYMBOL = re.compile(r"\b([A-Z0-9]{1,15}USDT)\b", re.I)
+_NAMED_SYMBOL = r"(?:[$#][A-Z0-9]{1,15}\b|[A-Z0-9]{1,15}USDT\b)"
+_SYMBOL_SEPARATOR = r"(?:\s*[,/&]\s*|\s+and\s+|\s+)"
+_NAMED_SYMBOL_GROUP = rf"{_NAMED_SYMBOL}(?:{_SYMBOL_SEPARATOR}{_NAMED_SYMBOL})*"
+_SYMBOL_HEADING = re.compile(
+    rf"^(?:{_NAMED_SYMBOL_GROUP}\s*:?|"
+    rf"(?P<caption>(?:long|short|longed|shorted)\s+{_NAMED_SYMBOL_GROUP}\s+here))$",
+    re.I,
+)
 _RESERVED_SYMBOL_TOKENS = {
     "BE",
     "CLOSE",
@@ -26,12 +34,13 @@ _RESERVED_SYMBOL_TOKENS = {
     "TRADE",
 }
 _TP_ACTION = r"(?:book(?:ed|ing)?|take(?:n)?|hit|done|smashed|here)"
+_TP1_LEVEL = r"(?:tp\s*1|first\s+tp)"
 
 _TP1 = re.compile(
     rf"(?:"
-    rf"\b(?:tp\s*1|first\s+tp)\b.*\b(?:{_TP_ACTION}|on\b)\b"
-    rf"|\b(?:{_TP_ACTION}|on\b).*\b(?:tp\s*1|first\s+tp)\b"
-    rf"|\b(?:tp\s*1|first\s+tp)\b"
+    rf"\b{_TP1_LEVEL}\b\s+(?:{_TP_ACTION}|on)\b"
+    rf"|\b{_TP_ACTION}\b.*\b{_TP1_LEVEL}\b"
+    rf"|^(?:{_NAMED_SYMBOL_GROUP}\s+)?#?{_TP1_LEVEL}(?:\s*[.!]|[^\x00-\x7F\w\s])*\s*$"
     rf"|\b(?:close|closed|closing|exit|exited|take|taken|took|book|booked|booking)\b.*(?:\b(?:half|partial)\b|50%)"
     rf"|(?:\b(?:half|partial)\b|50%).*\b(?:close|closed|closing|exit|exited|position|trade|booked|booking|profit)\b"
     rf")",
@@ -88,50 +97,83 @@ def looks_like_entry_signal(text: str) -> bool:
     return bool(_ENTRY_ANNOUNCEMENT.search(text or ""))
 
 
-_CLOSE = re.compile(
-    r"\b(?:close|closed|closing|exit|exited)\b.*\b(?:all|full|position|trade|here|at\s+entry|in\s+(?:small\s+)?profit|in\s+(?:small\s+)?loss|for\s+\d+(?:\.\d+)?R(?:\+)?(?:\s+profit)?)\b"
-    r"|\b(?:close|closed|closing|exit|exited)\s+(?:all\s+|fully\s+)?"
-    # "closed my $PUMP long" is the owned form below; a pronoun or article here is
-    # never a ticker, and matching it turned chatter ("closed my laptop, watching
-    # $BTC") into a close instruction for the symbol elsewhere in the message.
-    r"(?!my\b|our\b|the\b|it\b|this\b|that\b|all\b|fully\b)"
-    r"[$#]?[A-Z0-9]{1,15}\b"
-    r"|\b(?:fully\s+closed|trade\s+closed)\b",
+_CLOSE_VERB = r"(?:close|closed|closing|exit|exited|exiting)"
+_CLOSE_INTRO = r"(?:I\s+)?(?:(?:just|now|fully)\s+)*"
+_CLOSE_OUTCOME = (
+    r"(?:in\s+(?:(?:small|slight)\s+)?(?:profit|loss)"
+    r"|(?:at|near|around)\s+(?:entry|be|breakeven)|for\s+[+-]?\d+(?:\.\d+)?R)\b"
+)
+_CLOSE_TAIL = (
+    rf"(?=\s*(?:$|[,.:!]|[^\x00-\x7F\w\s]|{_CLOSE_OUTCOME}|[+-]?\d+(?:\.\d+)?R\b|"
+    r"(?:all|full|fully|here|now|it|this\s+one|(?:the\s+)?(?:position|trade)|long|short|for)\b))"
+)
+_CLOSE_PREDICATE = rf"{_CLOSE_INTRO}{_CLOSE_VERB}\b{_CLOSE_TAIL}"
+_NAMED_POSITION = rf"{_NAMED_SYMBOL}(?:\s+(?:long|short|position|trade)\b)?"
+_CLOSE_DIRECT = re.compile(
+    rf"^{_CLOSE_INTRO}{_CLOSE_VERB}\s+(?:(?:all|fully|here)\s+)*"
+    rf"(?:(?:my|our|the|it|this\s+one|the\s+trade|on)\s+|{_CLOSE_OUTCOME}\s+(?:on\s+)?)?"
+    rf"(?P<symbols>{_NAMED_POSITION}(?:{_SYMBOL_SEPARATOR}(?:(?:my|our|the)\s+)?"
+    rf"{_NAMED_POSITION})*){_CLOSE_TAIL}",
     re.I,
 )
-
-_NEGATED_CLOSE = re.compile(
-    r"(?<![$#])\b(?:do\s+not|don['’]?t|dont|never|not)\s+(?:close|exit)\b", re.I
-)
-
-#: A close stated at the breakeven area, or an imperative "close it". Matched before
-#: the conditional guard because the channel often adds an unrelated intention in the
-#: same sentence: "$PEPE close around entry Will wait for better opportunity" is an
-#: instruction to close, followed by what the author will do next (LIVE 2026-11-17).
-_CLOSE_IMPERATIVE = re.compile(
-    r"\b(?:close|closed|closing|exit|exited)\b[^\n]{0,20}?"
-    r"\b(?:around|near|at)\s+(?:entry|be|breakeven)\b"
-    r"|\b(?:close|exit)\s+(?:it|this one|the trade)\b",
+_CLOSE_SUBJECT = re.compile(
+    rf"^(?P<symbols>{_NAMED_SYMBOL_GROUP})\s*[:,–-]?\s*"
+    # "$PUMP up more than 3R on my main account and closed here"
+    rf"(?:(?:up|down)\b(?:(?!{_NAMED_SYMBOL}).)*?\band\s+)?"
+    rf"(?:(?:trade|position|long|short|was|is)\s+)?{_CLOSE_PREDICATE}",
     re.I,
 )
-
-#: A close of a named, owned position: "closed my $PUMP long will wait for
-#: momentum to settle" (LIVE 2026-11-23). The sentence after the close is the
-#: author's next intention, not a condition on it. Like the breakeven imperative
-#: above, this form is matched before the conditional guard so "will wait"
-#: cannot veto a close that already names its symbol.
-_CLOSE_OWNED = re.compile(
-    r"\b(?:close|closed|closing|exit|exited|exiting)\b[^\n]{0,12}?"
-    r"\b(?:my|our|the)\s+"
-    r"(?:[$#][A-Z0-9]{1,15}\b|[A-Z0-9]{1,15}USDT\b)"
-    r"(?:[^\n]{0,16}?\b(?:long|short|position|trade)\b)?",
+_CLOSE_FROM_HEADING = re.compile(rf"^{_CLOSE_PREDICATE}", re.I)
+# A fresh source-confirmed stop-out invalidates the same owned exposure as
+# an explicit close, including entry orders that have not filled yet.
+_STOP_HIT_LABEL = r"(?:sl|stop\s*loss)"
+_STOP_HIT_PRICE = r"(?:\s+at\s+(?:\$?\d[\d,]*(?:\.\d+)?|entry|be|breakeven)\b)?"
+_STOP_HIT_DIRECT = re.compile(
+    rf"^{_STOP_HIT_LABEL}\s+(?:was\s+)?hit{_STOP_HIT_PRICE}\s+on\s+"
+    rf"(?P<symbols>{_NAMED_SYMBOL_GROUP}){_CLOSE_TAIL}",
     re.I,
 )
-
-_CANDLE_ANALYSIS_CLOSE = re.compile(
-    r"\b(?:daily|candle|session|weekly|monthly|4h|1h|2h|15m)\s+close\b|\bclose\s+(?:above|below)\b",
+_STOP_HIT_SUBJECT = re.compile(
+    rf"^(?P<symbols>{_NAMED_SYMBOL_GROUP})\s*[:,–-]?\s*"
+    rf"(?:hit\s+(?:(?:my|the)\s+)?{_STOP_HIT_LABEL}|{_STOP_HIT_LABEL}\s+(?:was\s+)?hit)"
+    rf"\b{_STOP_HIT_PRICE}{_CLOSE_TAIL}",
     re.I,
 )
+# A bare lowercase ticker ("close sndk in small profit") needs an adjacent
+# trading outcome. A bare object or ownership noun is not a symbol.
+_CLOSE_BARE = re.compile(
+    rf"^(?:close|exit)\s+(?P<symbol>[A-Z0-9]{{1,15}})\s+{_CLOSE_OUTCOME}",
+    re.I,
+)
+_AMBIGUOUS_BARE_OBJECTS = {
+    "ALL",
+    "BOTH",
+    "EVERYTHING",
+    "FULL",
+    "FULLY",
+    "HERE",
+    "IT",
+    "LONGS",
+    "MY",
+    "NOW",
+    "ON",
+    "OUR",
+    "POSITION",
+    "POSITIONS",
+    "SHORTS",
+    "SOME",
+    "THAT",
+    "THE",
+    "THEM",
+    "THESE",
+    "THIS",
+    "THOSE",
+    "TRADES",
+    "YOUR",
+}
+# "closed my $PUMP long will wait for momentum to settle": the wait is the
+# author's next intention, not a condition on the named close.
+_CLOSE_FOLLOWUP = re.compile(r"(?:[,.!]\s*|\s+)(?:I\s+)?will\s+wait\b.*$", re.I)
 _HALF_OR_PARTIAL = re.compile(r"\b(?:half|partial)\b|50%", re.I)
 #: A booking instruction with no fraction and no TP label: the channel's
 #: "$TIA 2.5R Up so far, book some profits here" and "Book some profits also".
@@ -145,13 +187,21 @@ _BARE_BOOKING = re.compile(
     r"|\b(?:take|took|taking)\s+some\s+profits?\b",
     re.I,
 )
-#: Past narration ("booked profits last week") is a report, not an instruction.
-_HISTORICAL_BOOKING = re.compile(
-    r"\b(?:last\s+(?:week|month|night|time)|yesterday|previous(?:ly)?|earlier|ago|"
-    r"already\s+booked|the\s+other\s+day)\b",
+# A historical trade report is not an instruction.
+_HISTORICAL_MANAGEMENT = re.compile(
+    r"(?<![$#])\b(?:last\s+(?:week|month|night|time|day|year|monday|tuesday|wednesday|thursday|"
+    r"friday|saturday|sunday)|yesterday|previous(?:ly)?|earlier|ago|"
+    r"already\s+(?:booked|closed|exited|hit|taken)|the\s+other\s+day)\b",
     re.I,
 )
-_CONDITIONAL = re.compile(r"(?<![$#])\b(?:not|never|don['’]?t|if|when|unless|wait|waiting)\b", re.I)
+_CONDITIONAL = re.compile(
+    r"(?<![$#])\b(?:not|never|don['’]?t|if|when|unless|wait|waiting|"
+    r"would|could|should|might|maybe|may)\b",
+    re.I,
+)
+_CONDITION_HEADER = re.compile(
+    rf"^(?:{_NAMED_SYMBOL_GROUP}\s+)?(?:if|when|unless|wait|waiting)\b", re.I
+)
 # "don't forget to move your stoploss to entry" is an instruction, not a veto.
 _AFFIRMATIVE_REDIRECT = re.compile(r"\b(?:do\s+not|don['’]?t|never)\s+forget\s+to\b", re.I)
 
@@ -185,7 +235,7 @@ def is_bare_booking_text(text: str) -> bool:
         line = raw_line.strip()
         if not line:
             continue
-        if _CONDITIONAL.search(line) or _HISTORICAL_BOOKING.search(line):
+        if _is_noninstruction(line):
             continue
         if _HALF_OR_PARTIAL.search(line):
             # "booked half" is the explicit TP1 form and is matched earlier.
@@ -211,106 +261,115 @@ def _symbol_candidates(text: str) -> set[str]:
     candidates = [match.group(1).upper() for match in _EXPLICIT_SYMBOL.finditer(text)]
     candidates.extend(match.group(1).upper() for match in _FULL_SYMBOL.finditer(text))
     return {
-        token if token.endswith("USDT") else f"{token}USDT"
+        _normalize_symbol(token)
         for token in candidates
         if _is_symbol_candidate(token)
     }
 
 
+def _normalize_symbol(token: str) -> str:
+    return token if token.endswith("USDT") else f"{token}USDT"
+
+
 def parse_source_management(text: str) -> SourceManagement | None:
-    """Return a high-confidence single-symbol management instruction."""
-    cleaned = _AFFIRMATIVE_REDIRECT.sub("please", text or "")
-    normalized = _symbol_candidates(cleaned)
-    if not normalized:
-        return _generic_stop_management(cleaned)
-    if len(normalized) > 1:
-        return None
-    return _instruction_for_symbol(cleaned, normalized.pop())
+    """Return the single scoped management instruction, if there is exactly one."""
+    updates = parse_source_managements(text)
+    return updates[0] if len(updates) == 1 else None
 
 
 def parse_source_managements(text: str) -> list[SourceManagement]:
-    """Every management instruction in one message, one per named symbol.
-
-    The channel routinely posts one instruction covering several symbols
-    ("$WLD $BTC TP2 booked"). Collapsing that to a single instruction returned
-    ``None`` and dropped the whole message; each symbol is now enrolled on its
-    own, deduplicated by ``(source_message_id, revision, symbol, action)``.
-    """
+    """Return the first scoped management instruction for each named position."""
     cleaned = _AFFIRMATIVE_REDIRECT.sub("please", text or "")
-    normalized = _symbol_candidates(cleaned)
-    if not normalized:
-        generic = _generic_stop_management(cleaned)
-        return [generic] if generic is not None else []
-    updates = (_instruction_for_symbol(cleaned, symbol) for symbol in sorted(normalized))
-    return [update for update in updates if update is not None]
-
-
-def _owned_close(text: str) -> bool:
-    """A close instruction that names its target, matched before the conditional veto.
-
-    Negations, candle commentary and half/partial closes keep their existing
-    meanings: "don't close my $PUMP long" is not an instruction, "closed half of
-    my $PUMP long" is TP1, and "closed above $PUMP" is candle analysis.
-    """
-    if (
-        _NEGATED_CLOSE.search(text)
-        or _CANDLE_ANALYSIS_CLOSE.search(text)
-        or _HALF_OR_PARTIAL.search(text)
-    ):
-        return False
-    return bool(_CLOSE_IMPERATIVE.search(text) or _CLOSE_OWNED.search(text))
-
-
-def _instruction_for_symbol(text: str, symbol: str) -> SourceManagement | None:
-    """The instruction this text gives for one named symbol, if any."""
-    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
-    for line in lines:
-        if _owned_close(line):
-            return SourceManagement(symbol=symbol, action=ManagementAction.CLOSE)
-        if _CONDITIONAL.search(line):
+    allow_generic = not _symbol_candidates(cleaned)
+    generic: SourceManagement | None = None
+    updates: dict[str, SourceManagement] = {}
+    heading: set[str] = set()
+    conditional_paragraph = False
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            heading.clear()
+            conditional_paragraph = False
             continue
-        if _TP1.search(line):
-            return SourceManagement(symbol=symbol, action=ManagementAction.TP1_BOOKED)
-        if _TP_BOOKED.search(line):
-            return SourceManagement(symbol=symbol, action=ManagementAction.TP_BOOKED)
-        if _SL_TO_ENTRY.search(line):
-            return SourceManagement(symbol=symbol, action=ManagementAction.SL_TO_ENTRY)
-        stop_move = _stop_move_price(line)
-        if stop_move is not None:
-            return SourceManagement(
-                symbol=symbol, action=ManagementAction.SL_MOVE, target_price=stop_move
-            )
-        if is_bare_booking_text(line):
-            return SourceManagement(symbol=symbol, action=ManagementAction.TP1_BOOKED)
-        if (
-            _CLOSE.search(line)
-            and not _NEGATED_CLOSE.search(line)
-            and not _CANDLE_ANALYSIS_CLOSE.search(line)
-            and not _HALF_OR_PARTIAL.search(line)
+        conditional_paragraph |= _CONDITION_HEADER.match(line) is not None
+        if conditional_paragraph:
+            continue
+        clauses = line.split(";")
+        # A semicolon cannot lift a condition from a neighboring clause.
+        if len(clauses) > 1 and any(
+            _CONDITIONAL.search(_CLOSE_FOLLOWUP.sub("", clause)) for clause in clauses
         ):
-            return SourceManagement(symbol=symbol, action=ManagementAction.CLOSE)
+            heading.clear()
+            continue
+        for raw_clause in clauses:
+            clause = raw_clause.strip()
+            close_symbols = _close_symbols(clause, heading)
+            if close_symbols:
+                for symbol in close_symbols:
+                    updates.setdefault(symbol, SourceManagement(symbol, ManagementAction.CLOSE))
+            elif not _is_noninstruction(clause):
+                symbols = _symbol_candidates(clause) or heading
+                if symbols and (action := _named_management(clause)) is not None:
+                    kind, price = action
+                    for symbol in symbols:
+                        updates.setdefault(symbol, SourceManagement(symbol, kind, price))
+                elif not symbols and allow_generic and generic is None:
+                    generic = _generic_stop_management(clause)
+            # Consecutive standalone ticker headings may scope the same action.
+            scope = _SYMBOL_HEADING.fullmatch(clause)
+            if scope is None or scope["caption"] is not None:
+                heading.clear()
+            if scope is not None:
+                heading.update(_symbol_candidates(clause))
 
-    if not _CONDITIONAL.search(text):
-        if _TP1.search(text):
-            return SourceManagement(symbol=symbol, action=ManagementAction.TP1_BOOKED)
-        if _TP_BOOKED.search(text):
-            return SourceManagement(symbol=symbol, action=ManagementAction.TP_BOOKED)
-        if _SL_TO_ENTRY.search(text):
-            return SourceManagement(symbol=symbol, action=ManagementAction.SL_TO_ENTRY)
-        stop_move = _stop_move_price(text)
-        if stop_move is not None:
-            return SourceManagement(
-                symbol=symbol, action=ManagementAction.SL_MOVE, target_price=stop_move
-            )
-        if is_bare_booking_text(text):
-            return SourceManagement(symbol=symbol, action=ManagementAction.TP1_BOOKED)
+    if updates:
+        return [updates[symbol] for symbol in sorted(updates)]
+    return [generic] if generic is not None else []
+
+
+def _is_noninstruction(text: str) -> bool:
+    return "?" in text or bool(_CONDITIONAL.search(text) or _HISTORICAL_MANAGEMENT.search(text))
+
+
+def _close_symbols(text: str, heading: set[str]) -> set[str]:
+    """Extract only the symbols that are grammatical subjects or objects of a close."""
+    clause = _CLOSE_FOLLOWUP.sub("", text)
+    if _is_noninstruction(clause) or _HALF_OR_PARTIAL.search(clause):
+        return set()
+    match = (
+        _CLOSE_DIRECT.match(clause)
+        or _CLOSE_SUBJECT.match(clause)
+        or _STOP_HIT_DIRECT.match(clause)
+        or _STOP_HIT_SUBJECT.match(clause)
+    )
+    if match is not None:
+        return _symbol_candidates(match["symbols"])
+    bare = _CLOSE_BARE.match(clause)
+    if bare is not None:
+        token = bare["symbol"].upper()
         if (
-            _CLOSE.search(text)
-            and not _NEGATED_CLOSE.search(text)
-            and not _CANDLE_ANALYSIS_CLOSE.search(text)
-            and not _HALF_OR_PARTIAL.search(text)
+            not token.isdigit()
+            and token not in _AMBIGUOUS_BARE_OBJECTS
+            and _is_symbol_candidate(token)
         ):
-            return SourceManagement(symbol=symbol, action=ManagementAction.CLOSE)
+            return {_normalize_symbol(token)}
+    if heading and not _symbol_candidates(clause) and _CLOSE_FROM_HEADING.match(clause):
+        return heading
+    return set()
+
+
+def _named_management(text: str) -> tuple[ManagementAction, Decimal | None] | None:
+    if _TP1.search(text):
+        return ManagementAction.TP1_BOOKED, None
+    if _TP_BOOKED.search(text):
+        return ManagementAction.TP_BOOKED, None
+    if _SL_TO_ENTRY.search(text):
+        return ManagementAction.SL_TO_ENTRY, None
+    stop_move = _stop_move_price(text)
+    if stop_move is not None:
+        return ManagementAction.SL_MOVE, stop_move
+    if is_bare_booking_text(text):
+        return ManagementAction.TP1_BOOKED, None
     return None
 
 
@@ -340,17 +399,7 @@ def _generic_stop_management(text: str) -> SourceManagement | None:
     stop. Symbol-less parsing keeps the live lane from silently dropping the
     channel's most common reminder.
     """
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    for line in lines:
-        if _CONDITIONAL.search(line):
-            continue
-        if _SL_TO_ENTRY.search(line):
-            return SourceManagement(symbol=None, action=ManagementAction.SL_TO_ENTRY)
-        if is_bare_booking_text(line):
-            # Owner policy: a symbol-less booking reaches every open position, and
-            # the executor books only the ones already in profit.
-            return SourceManagement(symbol=None, action=ManagementAction.TP1_BOOKED)
-    if not _CONDITIONAL.search(text) and _SL_TO_ENTRY.search(text):
+    if _SL_TO_ENTRY.search(text):
         return SourceManagement(symbol=None, action=ManagementAction.SL_TO_ENTRY)
     if is_bare_booking_text(text):
         return SourceManagement(symbol=None, action=ManagementAction.TP1_BOOKED)

@@ -357,7 +357,7 @@ class TradingHandlers:
                     "kind": "entry",
                     "symbol": args["symbol"],
                     "order_type": args["order_type"],
-                    "protection": "native full-position SL and first-target TP",
+                    "protection": "native full-position stop and selected take profit",
                     **evidence,
                 }
             )
@@ -457,7 +457,8 @@ class TradingHandlers:
         targets = root["planned_take_profits"]
         if isinstance(targets, str):
             targets = json.loads(targets)
-        target = _decimal(root.get("active_take_profit_price") or targets[0])
+        target_value = root.get("active_take_profit_price") or (targets[0] if targets else None)
+        target = _decimal(target_value) if target_value is not None else None
         if action in {"protection.set_sl", "protection.sl_to_entry"}:
             stop = round_price_to_tick(
                 _decimal(row["openPriceAvg"] if action.endswith("sl_to_entry") else args["price"]),
@@ -477,7 +478,7 @@ class TradingHandlers:
             else str(quantity),
             "reduce_only": action.startswith("position."),
             "stop_loss": str(stop),
-            "take_profit": str(target),
+            "take_profit": str(target) if target is not None else None,
             "retained_sl_id": row.get("stopLossId"),
             "retained_tp_id": row.get("takeProfitId"),
             "provider_epoch": row.get("cTime"),
@@ -1015,7 +1016,9 @@ class TradingHandlers:
         client = self._graph().client
         meta = metadata_from_contract(find_contract(await client.get_contracts(), root.symbol))
         stop = root.active_stop_loss_price or root.planned_stop_loss
-        target = root.active_take_profit_price or root.planned_take_profits[0]
+        target = root.active_take_profit_price or (
+            root.planned_take_profits[0] if root.planned_take_profits else None
+        )
         if action in {"protection.set_sl", "protection.sl_to_entry"}:
             stop = round_price_to_tick(_decimal(price), meta.price_tick)
         elif action == "protection.set_tp":
@@ -1023,7 +1026,9 @@ class TradingHandlers:
         ticker = await client.get_ticker(root.symbol)
         mark = _decimal(ticker["lastPr"])
         sign = Decimal(1) if root.side == "BUY" else Decimal(-1)
-        if (mark - stop) * sign < meta.price_tick or (target - mark) * sign < meta.price_tick:
+        if (mark - stop) * sign < meta.price_tick or (
+            target is not None and (target - mark) * sign < meta.price_tick
+        ):
             raise ValueError("native protection must clear the current mark by one tick")
         row = position["row"]
         sl_id, tp_id = row.get("stopLossId"), row.get("takeProfitId")
@@ -1057,7 +1062,9 @@ class TradingHandlers:
             identities[kind] = _plan_order_id(matching[0]) if matching else None
         sl_id, tp_id = identities["pos_loss"], identities["pos_profit"]
         repair = action == "protection.repair_native"
-        if repair and sl_id and tp_id:
+        modify_target = action == "protection.set_tp"
+        targets = (target,) if target is not None else ()
+        if repair and sl_id and (tp_id or not targets):
             # Reconciliation repair does not replace healthy retained plans.
             intent = LiveIntentRecord(
                 "bitget",
@@ -1069,14 +1076,14 @@ class TradingHandlers:
                 position["quantity"],
                 provider_order_id=str(sl_id),
                 planned_stop_loss=stop,
-                planned_take_profits=(target,),
+                planned_take_profits=targets,
                 stop_mutation_root_oid=root.client_oid,
-                stop_mutation_take_profit_id=str(tp_id),
+                stop_mutation_take_profit_id=str(tp_id) if tp_id else None,
             )
             self._claim_intent(intent)
             return await self._protection_readback(oid)
-        if not repair and (not sl_id or not tp_id):
-            raise ValueError("selected modification requires both exact native plans; use repair")
+        if not repair and (not sl_id or (targets and not tp_id and not modify_target)):
+            raise ValueError("selected modification requires exact native plan ownership; use repair")
         intent = LiveIntentRecord(
             "bitget",
             oid,
@@ -1089,7 +1096,7 @@ class TradingHandlers:
             if (tp_id if action == "protection.set_tp" else sl_id)
             else None,
             planned_stop_loss=stop,
-            planned_take_profits=(target,),
+            planned_take_profits=targets,
             stop_mutation_root_oid=root.client_oid,
             stop_mutation_take_profit_id=str(sl_id if action == "protection.set_tp" else tp_id)
             if (sl_id if action == "protection.set_tp" else tp_id)
@@ -1097,15 +1104,15 @@ class TradingHandlers:
         )
         if not self._claim_intent(intent):
             return await self._protection_readback(oid)
-        if repair:
+        if repair or (modify_target and not tp_id):
             await client.place_position_tpsl(
                 symbol=root.symbol,
                 hold_side=row["holdSide"],
                 quantity=str(position["quantity"]),
                 stop_loss=str(stop) if not sl_id else None,
-                take_profit=str(target) if not tp_id else None,
+                take_profit=str(target) if target is not None and not tp_id else None,
                 stop_loss_client_oid=root.client_oid + "-sl" if not sl_id else None,
-                take_profit_client_oid=root.client_oid + "-tp" if not tp_id else None,
+                take_profit_client_oid=root.client_oid + "-tp" if targets and not tp_id else None,
             )
         else:
             await client.modify_position_stop_loss(
@@ -1134,12 +1141,13 @@ class TradingHandlers:
             raise ValueError("protection readback requires exact owned entry root")
         self._owned(root.client_oid, self._active_job["scope"])
         client = self._graph().client
+        target = intent.planned_take_profits[0] if intent.planned_take_profits else None
         expectation = NativeProtectionExpectation(
             symbol=intent.symbol,
             hold_side="long" if root.side == "BUY" else "short",
             quantity=intent.requested_qty,
             stop_loss=intent.planned_stop_loss,
-            take_profit=intent.planned_take_profits[0],
+            take_profit=target,
             stop_loss_client_oid=root.client_oid + "-sl",
             take_profit_client_oid=root.client_oid + "-tp",
             stop_loss_provider_order_id=(intent.provider_order_id if intent.role == "SL" else None)
@@ -1174,7 +1182,7 @@ class TradingHandlers:
                 AND margin_reservation_id=%s""",
                 (
                     intent.planned_stop_loss,
-                    intent.planned_take_profits[0],
+                    target,
                     root.margin_reservation_id,
                 ),
             )

@@ -15,9 +15,9 @@ import shutil
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any, cast
 
 from fatty_trader.analyzer.codex_runner import CodexRunner, CodexRunnerConfig
@@ -772,18 +772,16 @@ def _bitget_dispatch_preflight(
             )
         observed_at = account.observed_at
         validate_observed_at(observed_at, "balance")
+        market_price = snapshot.current_price
+        route_observed_at = datetime.now(UTC)
+        from fatty_trader.analyzer.deterministic_parser import source_entry_range, source_market_entry
         from fatty_trader.execution.bitget_admission import (
             BitgetEntrySubmission,
             normalized_protection_prices,
         )
         from fatty_trader.execution.bitget_dispatch_execution import BitgetDispatchExecution
         from fatty_trader.execution.bitget_dispatcher import BitgetAdmission
-        from fatty_trader.execution.entry_routing import (
-            EntryMode,
-            EntryRoute,
-            is_explicit_market_signal,
-            route_entry,
-        )
+        from fatty_trader.execution.entry_routing import EntryMode, route_entry
         from fatty_trader.risk.live_policy import LiveSizingInput, plan_live_position
         from fatty_trader.risk.price_scale import align_price_scale
         from fatty_trader.risk.sizing import round_price_to_tick
@@ -792,7 +790,7 @@ def _bitget_dispatch_preflight(
             entry_price=dispatch.entry_price,
             stop_loss=dispatch.stop_loss,
             take_profits=dispatch.take_profits,
-            market_price=snapshot.current_price,
+            market_price=market_price,
             direction=dispatch.direction,
         )
         if applied_scale != Decimal("1"):
@@ -805,73 +803,70 @@ def _bitget_dispatch_preflight(
                 flush=True,
             )
 
-        normalized_entry = round_price_to_tick(aligned_entry, metadata.price_tick)
-        source_time = getattr(dispatch, "source_received_at", None)
-        recent_window = int(environ.get("BITGET_JUST_DEPARTED_WINDOW_SECONDS", "60"))
-        late_threshold = Decimal(environ.get("BITGET_LATE_ENTRY_THRESHOLD_PCT", "0.005"))
-        # Keep routing and sizing on one observation; later reads must not turn
-        # a split-sized total into a full-market quantity with different limits.
-        route_observed_at = datetime.now(UTC)
-        source_text = getattr(dispatch, "source_text", None)
-        force_market = is_explicit_market_signal(source_text)
-
-        def routed(quantity: Decimal) -> EntryRoute:
-            if getattr(dispatch, "order_type", "MARKET") == "LIMIT":
-                return EntryRoute(
-                    EntryMode.LIMIT_ONLY,
-                    Decimal("0"),
-                    quantity,
-                    normalized_entry,
-                    "explicit-manual-limit",
-                )
-            if force_market or source_time is None:
-                return EntryRoute(
-                    EntryMode.FULL_MARKET,
-                    quantity,
-                    Decimal("0"),
-                    None,
-                    "explicit-market-signal" if force_market else "market-entry-no-source-time",
-                )
-            return route_entry(
-                direction=Direction(dispatch.direction),
-                signal_entry=normalized_entry,
-                market_price=snapshot.current_price,
-                total_quantity=quantity,
-                late_threshold_pct=late_threshold,
-                source_received_at=source_time,
-                recent_window_seconds=recent_window,
-                now=route_observed_at,
-                force_market=force_market,
+        direction = Direction(dispatch.direction)
+        source_text = getattr(dispatch, "source_text", None) or ""
+        source_range = source_entry_range(source_text)
+        entry_range = None
+        if source_range is not None:
+            low, high = sorted(price / applied_scale for price in source_range)
+            tick = metadata.price_tick
+            # Round inward: neither side may acquire a worse fill cap just because
+            # the source prices fall between two venue ticks.
+            entry_range = (
+                (low / tick).to_integral_value(rounding=ROUND_CEILING) * tick,
+                (high / tick).to_integral_value(rounding=ROUND_FLOOR) * tick,
             )
-
-        split = routed(Decimal("4")).market_quantity > 0 and routed(Decimal("4")).limit_quantity > 0
-        sizing_price = (
-            max(snapshot.current_price, normalized_entry)
-            if split
-            else normalized_entry
-            if getattr(dispatch, "order_type", "MARKET") == "LIMIT"
-            else snapshot.current_price
+        normalized_entry = (
+            round_price_to_tick(aligned_entry, metadata.price_tick)
+            if entry_range is None
+            else aligned_entry
         )
+        order_type = getattr(dispatch, "order_type", "MARKET")
+        # Route once on the captured mark and source age, before awaiting any other
+        # provider evidence. Express the legs as fractions until sizing succeeds.
+        entry_route = route_entry(
+            direction=direction,
+            signal_entry=normalized_entry,
+            market_price=market_price,
+            total_quantity=Decimal("1"),
+            late_threshold_pct=Decimal(environ.get("BITGET_LATE_ENTRY_THRESHOLD_PCT", "0.005")),
+            source_received_at=getattr(dispatch, "source_received_at", None),
+            recent_window_seconds=min(
+                60, int(environ.get("BITGET_JUST_DEPARTED_WINDOW_SECONDS", "60"))
+            ),
+            now=route_observed_at,
+            force_market=entry_range is None
+            and ((is_manual and order_type == "MARKET") or source_market_entry(source_text)),
+            force_limit=order_type == "LIMIT",
+            entry_range=entry_range,
+        )
+        limit_price = entry_route.limit_price
+        split = entry_route.mode is EntryMode.SPLIT_MARKET_LIMIT
+        if limit_price is None:
+            sizing_price = market_price
+        elif split:
+            sizing_price = max(market_price, limit_price)
+        else:
+            sizing_price = limit_price
 
-        canonical_targets = aligned_tps
-        if not canonical_targets:
-            risk_distance = abs(sizing_price - aligned_sl)
-            sign = (
-                Decimal("1") if Direction(dispatch.direction) is Direction.LONG else Decimal("-1")
+        protection_entry = market_price if split else sizing_price
+        protection_reference = aligned_entry
+        if entry_range is not None:
+            # Check both band edges and account for available price improvement;
+            # a marketable cap must not admit an already-invalid stop.
+            low, high = entry_range
+            protection_reference = (
+                min(low, market_price) if direction is Direction.LONG else max(high, market_price)
             )
-            derived_tp = round_price_to_tick(
-                sizing_price + (sign * risk_distance * Decimal("1.5")), metadata.price_tick
-            )
-            if (derived_tp - sizing_price) * sign >= metadata.price_tick and derived_tp > 0:
-                canonical_targets = (derived_tp,)
         planned_stop, planned_targets = normalized_protection_prices(
-            direction=Direction(dispatch.direction),
-            entry=sizing_price,
-            canonical_entry=aligned_entry,
+            direction=direction,
+            entry=protection_entry,
+            canonical_entry=protection_reference,
             stop_loss=aligned_sl,
-            take_profits=canonical_targets,
+            take_profits=aligned_tps,
             price_tick=metadata.price_tick,
         )
+        native_targets = planned_targets[-1:]
 
         if requested_margin is not None and (
             not requested_margin.is_finite()
@@ -916,11 +911,12 @@ def _bitget_dispatch_preflight(
                 available_usdt=available_balance,
                 desired_leverage=requested_leverage or desired_leverage,
                 entry=sizing_price,
-                direction=Direction(dispatch.direction),
+                direction=direction,
                 active_positions=active_positions,
                 stop_loss=planned_stop,
-                split_market_price=snapshot.current_price if split else None,
-                split_limit_price=normalized_entry if split else None,
+                split_market_price=market_price if split else None,
+                split_limit_price=limit_price if split else None,
+                limit_only=entry_route.mode is EntryMode.LIMIT_ONLY,
             )
         )
         if (
@@ -930,47 +926,22 @@ def _bitget_dispatch_preflight(
             or decision.margin_usdt is None
             or decision.notional_usdt is None
         ):
-            if split:
-                fallback_decision = plan_live_position(
-                    LiveSizingInput(
-                        meta=metadata,
-                        risk=risk,
-                        available_usdt=available_balance,
-                        desired_leverage=requested_leverage or desired_leverage,
-                        entry=normalized_entry,
-                        direction=Direction(dispatch.direction),
-                        active_positions=active_positions,
-                        stop_loss=planned_stop,
-                        split_market_price=None,
-                        split_limit_price=None,
-                    )
-                )
-                if fallback_decision.accepted and fallback_decision.quantity is not None:
-                    decision = fallback_decision
-                    split = False
-            if (
-                not decision.accepted
-                or decision.quantity is None
-                or decision.leverage is None
-                or decision.margin_usdt is None
-                or decision.notional_usdt is None
-            ):
-                raise ValueError(f"Bitget live sizing rejected: {decision.reason}")
-        if not split:
-            entry_route = EntryRoute(EntryMode.FULL_MARKET, decision.quantity, Decimal("0"), None)
-        else:
-            entry_route = routed(decision.quantity)
-        if entry_route.limit_quantity > 0:
+            raise ValueError(f"Bitget live sizing rejected: {decision.reason}")
+        entry_route = replace(
+            entry_route,
+            market_quantity=entry_route.market_quantity * decision.quantity,
+            limit_quantity=entry_route.limit_quantity * decision.quantity,
+        )
+        if split:
+            assert limit_price is not None
             for quantity, price, maximum in (
                 (
                     entry_route.market_quantity,
-                    snapshot.current_price,
+                    market_price,
                     metadata.max_market_order_qty,
                 ),
-                (entry_route.limit_quantity, normalized_entry, metadata.max_order_qty),
+                (entry_route.limit_quantity, limit_price, metadata.max_order_qty),
             ):
-                if quantity == 0:
-                    continue
                 if quantity % metadata.size_step != 0:
                     raise ValueError(
                         "Bitget split rejected: exact 25/75 is not quantity-step aligned"
@@ -989,7 +960,7 @@ def _bitget_dispatch_preflight(
                 "margin_usdt": str(decision.margin_usdt),
                 "notional_usdt": str(decision.notional_usdt),
                 "stop_loss": str(planned_stop),
-                "take_profit": str(planned_targets[0]),
+                "take_profit": str(native_targets[0]) if native_targets else None,
                 "entry_price": str(sizing_price),
                 "observed_at": observed_at.isoformat(),
                 "active_symbols": list(provider_active_symbols),
@@ -1036,7 +1007,7 @@ def _bitget_dispatch_preflight(
                 margin_reservation_id=admission.reservation_id,
                 observed_at=observed_at,
                 planned_stop_loss=planned_stop,
-                planned_take_profits=planned_targets,
+                planned_take_profits=native_targets,
                 entry_route=entry_route,
             )
         )
@@ -1115,7 +1086,9 @@ async def run_bitget_dispatcher(environ: Mapping[str, str]) -> None:
         while True:
             now = time.monotonic()
             if runtime is not None and now >= next_recovery:
-                await runtime.execution.recover_entry_lifecycles()  # type: ignore[attr-defined]
+                await runtime.execution.recover_entry_lifecycles(  # type: ignore[attr-defined]
+                    protect_resting_fills=True
+                )
                 next_recovery = time.monotonic() + recovery_interval
             if runtime is not None and runtime.execution.recovery_ready is not True:  # type: ignore[attr-defined]
                 issues = runtime.execution.recovery_issues  # type: ignore[attr-defined]

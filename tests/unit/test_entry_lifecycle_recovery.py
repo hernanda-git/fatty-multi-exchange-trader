@@ -5,8 +5,9 @@ import pytest
 from test_bitget_dispatch_execution_adapter import Execution, _dispatch, _result, _submission
 
 from fatty_trader.exchanges.bitget.async_execution import AsyncProtectionResult
-from fatty_trader.exchanges.bitget.live import InMemoryLiveIntentStore
+from fatty_trader.exchanges.bitget.live import InMemoryLiveIntentStore, LiveOrderStatus
 from fatty_trader.execution.bitget_dispatch_execution import BitgetDispatchExecution
+from fatty_trader.execution.entry_routing import EntryMode, EntryRoute
 from fatty_trader.execution.protection import ProtectionState
 
 
@@ -64,6 +65,57 @@ async def test_restart_get_only_restores_expectation_or_durable_escalation(crash
         else "recovery-missing-protection:missing-native-protection"
     )
     assert store.get(intent.client_oid).state == "filled"
+
+
+@pytest.mark.asyncio
+async def test_resting_limit_preserves_price_and_protects_later_stop_only_fill():
+    dispatch = _dispatch()
+    quantity = Decimal("0.002")
+    limit_price = Decimal("63950")
+    submission = replace(
+        _submission(),
+        planned_take_profits=(),
+        entry_route=EntryRoute(EntryMode.LIMIT_ONLY, Decimal("0"), quantity, limit_price),
+    )
+    store = InMemoryLiveIntentStore()
+    execution = Execution(
+        result=_result(LiveOrderStatus.ACCEPTED),
+        protection=AsyncProtectionResult(ProtectionState.VENUE_PROTECTED, quantity),
+    )
+    oid = BitgetDispatchExecution.client_oid(dispatch)
+    repo = Repository(replace(dispatch, state="ACKNOWLEDGED"), oid)
+
+    async def read_protection(entry, plan):
+        if execution.protect_calls:
+            return AsyncProtectionResult(ProtectionState.VENUE_PROTECTED, quantity)
+        return AsyncProtectionResult(ProtectionState.DEGRADED, quantity, "missing-stop-loss")
+
+    adapter = BitgetDispatchExecution(execution, store)
+    assert await adapter.submit_entry(dispatch, submission) == "ACKNOWLEDGED"
+    intent = store.get(oid)
+    assert intent is not None
+    assert (intent.order_type, intent.limit_price, intent.requested_qty) == (
+        "limit",
+        limit_price,
+        quantity,
+    )
+    assert execution.protect_calls == []
+    recovered = BitgetDispatchExecution(
+        execution, store, dispatch_repository=repo, recovery_protection=read_protection
+    )
+    await recovered.recover_entry_lifecycles()
+    assert recovered.recovery_ready
+    execution.result = _result()
+    await recovered.recover_entry_lifecycles()
+    assert not recovered.recovery_ready
+    assert execution.protect_calls == []
+    await recovered.recover_entry_lifecycles(protect_resting_fills=True)
+    await recovered.recover_entry_lifecycles(protect_resting_fills=True)
+    assert repo.events[-1]["reason"] == "recovery-protection-verified"
+    assert execution.submit_calls == execution.protect_calls == [oid]
+    assert execution.protection_plans[0].quantity == quantity
+    assert execution.protection_plans[0].stop_loss == submission.planned_stop_loss
+    assert execution.protection_plans[0].take_profits == ()
 
 
 @pytest.mark.asyncio

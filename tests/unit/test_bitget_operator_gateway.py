@@ -384,6 +384,25 @@ def test_source_stop_modifies_exact_owned_sl_preserves_full_tp_and_rounds_tick()
     gateway.close()
 
 
+def test_source_stop_move_on_stop_only_position_never_creates_a_tp() -> None:
+    gateway, client, store = stop_gateway()
+    root = store.get("root-entry")
+    assert root is not None
+    root.planned_take_profits = ()
+    store.update(root)
+    client.position_rows[0]["takeProfitId"] = None
+    client.plans.pop()
+
+    move_stop(gateway)
+
+    assert store.get("management-sl").state == "reconciled"
+    updated = store.get("root-entry")
+    assert updated is not None and updated.active_stop_loss_price == Decimal("60000")
+    assert len(client.plans) == 1
+    assert not any(name == "place_position_tpsl" for name, _ in client.calls)
+    gateway.close()
+
+
 def test_source_stop_accepts_venue_margin_echo_on_position_level_plans() -> None:
     """The venue echoes account margin metadata on pos plans; it is not a mismatch."""
     gateway, client, store = stop_gateway()

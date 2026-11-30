@@ -9,10 +9,14 @@ from uuid import uuid4
 import pytest
 
 from fatty_trader.domain.enums import Direction, Exchange
-from fatty_trader.exchanges.bitget.async_execution import AsyncBitgetExecution
+from fatty_trader.exchanges.bitget.async_execution import AsyncBitgetExecution, AsyncExecutionResult
 from fatty_trader.exchanges.bitget.async_venue import AsyncBitgetVenue
 from fatty_trader.exchanges.bitget.client import BitgetApiError, BitgetUnknownResultError
-from fatty_trader.exchanges.bitget.live import LiveIntentRecord, LiveOrderStatus
+from fatty_trader.exchanges.bitget.live import (
+    InMemoryLiveIntentStore,
+    LiveIntentRecord,
+    LiveOrderStatus,
+)
 from fatty_trader.execution.protection import ProtectionPlan, ProtectionState
 
 
@@ -461,6 +465,62 @@ async def test_post_fill_mismatch_is_recorded_without_durable_dispatch_latch() -
     await adapter.submit_entry(_admitted_intent())
 
     assert reconciliations.observations[0].status == "mismatch"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("quantity", "status"), [("0.15", "within_tolerance"), ("0.16", "mismatch")])
+async def test_verified_partial_close_reconciles_only_the_owned_margin(
+    quantity: str, status: str
+) -> None:
+    class ResidualClient(FakeAsyncClient):
+        async def get_single_position(self, symbol: str) -> list[dict[str, str]]:
+            return [
+                {
+                    "symbol": symbol,
+                    "holdSide": "long",
+                    "total": quantity,
+                    "openPriceAvg": "25.212",
+                    "markPrice": "26.1",
+                    "marginSize": "0.30240552197",
+                    "marginMode": "isolated",
+                    "leverage": "13",
+                }
+            ]
+
+    class Residuals(InMemoryLiveIntentStore):
+        def remaining_owned_quantity(self, root_oid: str) -> Decimal:
+            return Decimal("0.15")
+
+    class Reconciliations:
+        def __init__(self) -> None:
+            self.observations: list[Any] = []
+
+        def record(self, observation: Any) -> None:
+            self.observations.append(observation)
+
+    client = ResidualClient()
+    observations = Reconciliations()
+    adapter = AsyncBitgetExecution(
+        client, AsyncBitgetVenue(client), reconciliation_repository=observations
+    )
+    intent = _admitted_intent()
+    intent.planned_leverage = 13
+    intent.planned_margin_usdt = Decimal("0.5619307692307692307692307692")
+    intent.filled_qty = Decimal("0.29")
+
+    result = AsyncExecutionResult(
+        intent.client_oid,
+        LiveOrderStatus.FILLED,
+        intent.filled_qty,
+        Decimal("25.212"),
+        Decimal("0"),
+        "order",
+        (),
+    )
+    await adapter.reconcile_post_fill(intent, result, store=Residuals())
+
+    assert observations.observations[0].status == status
+    assert adapter.degraded == (status == "mismatch")
 
 
 @pytest.mark.asyncio

@@ -542,6 +542,11 @@ def test_native_split_aggregate_ownership_needs_no_fallback_registration():
         is None
     )
     assert native_position_owner(position, plans, [root], "DEMO") is None
+    stop_only_root = {**root, "planned_take_profits": []}
+    stop_only_position = {**position, "takeProfitId": None}
+    assert native_position_owner(stop_only_position, plans[:1], [stop_only_root], "LIVE")
+    assert not native_position_owner(stop_only_position, plans[:1], [root], "LIVE")
+    assert not native_position_owner(position, plans[:1], [stop_only_root], "LIVE")
 
 
 def test_split_residual_delegates_canonical_domain_owner(monkeypatch):

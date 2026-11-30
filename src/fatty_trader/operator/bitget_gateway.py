@@ -421,9 +421,9 @@ class BitgetOperatorGateway:
             or root is None
             or root.role != "ENTRY"
             or not intent.provider_order_id
-            or not intent.stop_mutation_take_profit_id
+            or bool(intent.planned_take_profits) != bool(intent.stop_mutation_take_profit_id)
             or intent.planned_stop_loss is None
-            or not intent.planned_take_profits
+            or intent.planned_take_profits is None
         ):
             raise SourceManagementReconciliationPending("stop mutation ownership is unconfirmed")
         expectation = NativeProtectionExpectation(
@@ -431,7 +431,7 @@ class BitgetOperatorGateway:
             hold_side="long" if intent.side == "SELL" else "short",
             quantity=intent.requested_qty,
             stop_loss=intent.planned_stop_loss,
-            take_profit=intent.planned_take_profits[0],
+            take_profit=intent.planned_take_profits[0] if intent.planned_take_profits else None,
             stop_loss_client_oid=self._native_plan_client_oid(root, "SL"),
             take_profit_client_oid=self._native_plan_client_oid(root, "TP"),
             stop_loss_provider_order_id=intent.provider_order_id,

@@ -13,6 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from fatty_trader.analyzer.codex_runner import CodexRunResult
+from fatty_trader.analyzer.deterministic_parser import (
+    caption_terms,
+    source_entry_rejection,
+    source_scalp_stands_down,
+)
 from fatty_trader.analyzer.source_guard import entry_stands_down
 from fatty_trader.analyzer.trade_management import ManagementAction, SourceManagement
 from fatty_trader.domain.enums import Direction
@@ -59,8 +64,9 @@ def image_classifier_prompt(text: str) -> str:
         "with exactly these top-level keys: message and setup. The message is a concise summary. "
         "The setup is an object with action (ENTER or CLOSE), asset, side, entry, stop_loss, "
         "take_profits, and any clearly marked levels; use null or [] when absent or unreadable. "
-        "Never invent prices, timeframe, stop loss, or targets. Do not return a status, decision, "
-        "or execution instruction.\nCAPTION:\n" + text
+        "Only include an explicit, legible take-profit level in take_profits, not generic "
+        "support or resistance. Never invent prices, timeframe, stop loss, or targets. "
+        "Do not return a status, decision, or execution instruction.\nCAPTION:\n" + text
     )
 
 
@@ -106,82 +112,79 @@ def analyze_image_json(
         return {"message": "Image analysis returned invalid JSON", "setup": {}}
 
 
+_IMAGE_PRICE = r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
+_IMAGE_ENTRY = re.compile(rf"({_IMAGE_PRICE})(?:\s*[-–—]\s*{_IMAGE_PRICE})?")
+_IMAGE_TARGET = re.compile(_IMAGE_PRICE)
+
+
 def _extract_first_decimal(value: Any) -> Decimal | None:
-    if value is None:
-        return None
-    s = str(value).strip()
-    match = re.search(r"(\d+(?:\.\d+(?:[eE][+-]?\d+)?)?)", s)
-    if not match:
-        return None
-    try:
-        return Decimal(match.group(1))
-    except (InvalidOperation, ValueError):
-        return None
+    match = _IMAGE_ENTRY.fullmatch(str(value).strip())
+    return Decimal(match.group(1)) if match is not None else None
 
 
-def _extract_all_decimals(values: Any) -> list[Decimal]:
-    if not values:
-        return []
+def _extract_targets(values: Any) -> tuple[Decimal, ...]:
+    if values is None:
+        return ()
     if not isinstance(values, (list, tuple)):
-        values = [values]
-    res: list[Decimal] = []
-    for item in values:
-        for match in re.finditer(r"(\d+(?:\.\d+(?:[eE][+-]?\d+)?)?)", str(item)):
-            try:
-                res.append(Decimal(match.group(1)))
-            except (InvalidOperation, ValueError):
-                pass
-    return res
+        values = (values,)
+    prices = tuple(str(value).strip() for value in values)
+    if not all(_IMAGE_TARGET.fullmatch(price) for price in prices):
+        return ()
+    return tuple(Decimal(price) for price in prices)
 
 
 def signal_from_image_json(
     data: dict[str, Any], *, message_id: int, source_revision: str, original_text: str = ""
 ) -> CanonicalSignal | None:
-    if entry_stands_down(original_text):
+    if (
+        entry_stands_down(original_text)
+        or source_entry_rejection(original_text)
+        or source_scalp_stands_down(original_text)
+    ):
         return None
     setup = data.get("setup")
     if not isinstance(setup, dict) or str(setup.get("action", "")).upper() != "ENTER":
         return None
     caption = str(data.get("message") or "").casefold()
-    if entry_stands_down(caption):
+    if entry_stands_down(caption) or source_entry_rejection(caption):
         return None
     try:
-        pair = str(setup.get("asset") or setup.get("pair") or "").upper()
-        pair = pair.replace("#", "").replace("$", "").removesuffix("USDT")
-        side = str(setup.get("side") or setup.get("direction") or "").upper()
-        direction = Direction(side)
+        source = caption_terms(original_text)
+        model_pair = str(setup.get("asset") or setup.get("pair") or "").upper()
+        model_pair = model_pair.replace("#", "").replace("$", "").removesuffix("USDT")
+        model_side = str(setup.get("side") or setup.get("direction") or "").upper()
+        # Do not apply levels from a chart interpreted as another asset or side.
+        if (source.pair and model_pair and source.pair != model_pair) or (
+            source.direction and model_side and source.direction.value != model_side
+        ):
+            return None
+        pair = source.pair or model_pair
+        direction = source.direction or Direction(model_side)
 
-        entry = _extract_first_decimal(setup.get("entry") or setup.get("entry_price"))
+        entry = source.entry
+        if entry is None:
+            entry = _extract_first_decimal(setup.get("entry") or setup.get("entry_price"))
         if entry is None and isinstance(setup.get("levels"), dict):
             entry = _extract_first_decimal(setup["levels"].get("chart_entry_zone"))
-        stop = _extract_first_decimal(setup.get("stop_loss") or setup.get("stop"))
+        stop = source.stop
+        if stop is None:
+            stop = _extract_first_decimal(setup.get("stop_loss") or setup.get("stop"))
         if entry is None or stop is None or entry <= 0 or stop <= 0:
             return None
 
-        raw_targets = setup.get("take_profits") or setup.get("targets")
-        targets = _extract_all_decimals(raw_targets)
-        if not targets and isinstance(setup.get("levels"), dict):
-            level_key = (
-                "lower_marked_level" if direction is Direction.SHORT else "upper_marked_level"
-            )
-            targets = _extract_all_decimals(setup["levels"].get(level_key))
-
-        # Harmonize target scales if they were extracted in chart units (e.g. 1e-5) while entry is unscaled (e.g. 0.51)
-        aligned_targets: list[Decimal] = []
-        for target in targets:
-            if target > 0 and entry > 0:
-                ratio = float(entry / target)
-                if ratio > 0:
-                    k = round(math.log10(ratio))
-                    if k != 0 and abs(k) <= 8:
-                        candidate = target * (Decimal(10) ** k)
-                    else:
-                        candidate = target
-                    # Geometry check for direction
-                    if direction is Direction.LONG and candidate > entry:
-                        aligned_targets.append(candidate)
-                    elif direction is Direction.SHORT and candidate < entry:
-                        aligned_targets.append(candidate)
+        targets = source.targets
+        if not targets:
+            chart_targets = _extract_targets(setup.get("take_profits") or setup.get("targets"))
+            # Some charts label targets in a different decimal scale than the caption.
+            aligned: list[Decimal] = []
+            for target in chart_targets:
+                if target <= 0:
+                    return None
+                scale = round(math.log10(float(entry / target)))
+                aligned.append(target * (Decimal(10) ** scale) if 0 < abs(scale) <= 8 else target)
+            targets = tuple(aligned)
+        if not targets:
+            return None
 
         return CanonicalSignal(
             source_message_id=message_id,
@@ -190,9 +193,9 @@ def signal_from_image_json(
             direction=direction,
             entry_price=entry,
             stop_loss=stop,
-            take_profits=tuple(aligned_targets),
+            take_profits=targets,
         )
-    except (InvalidOperation, TypeError, ValueError):
+    except (InvalidOperation, OverflowError, TypeError, ValueError):
         return None
 
 

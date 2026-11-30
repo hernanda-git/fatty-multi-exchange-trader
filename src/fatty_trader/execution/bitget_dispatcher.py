@@ -96,7 +96,6 @@ class EntryRoutingSnapshot:
     market_price: Decimal
     limit_context: LimitEntryContext | None
     late_threshold_pct: Decimal = Decimal("0.005")
-    near_limit_threshold_pct: Decimal | None = None
 
 
 class BitgetDispatcher:
@@ -328,7 +327,6 @@ class BitgetDispatcher:
                     market_price=snapshot.market_price,
                     total_quantity=plan_quantity,
                     late_threshold_pct=snapshot.late_threshold_pct,
-                    near_limit_threshold_pct=snapshot.near_limit_threshold_pct,
                     limit_context=snapshot.limit_context,
                 )
                 audit["routing"] = {
@@ -336,11 +334,6 @@ class BitgetDispatcher:
                     "market_price": str(snapshot.market_price),
                     "signal_entry": str(dispatch.entry_price),
                     "late_threshold_pct": str(snapshot.late_threshold_pct),
-                    "near_limit_threshold_pct": (
-                        str(snapshot.near_limit_threshold_pct)
-                        if snapshot.near_limit_threshold_pct is not None
-                        else None
-                    ),
                 }
             except Exception as exc:
                 self._release_admission(dispatch, submission)

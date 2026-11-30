@@ -23,6 +23,7 @@ from fatty_trader.exchanges.bitget.live import (
 from fatty_trader.execution.bitget_admission import BitgetEntrySubmission
 from fatty_trader.execution.bitget_dispatch_repository import BitgetDispatch, dispatch_evidence
 from fatty_trader.execution.bitget_protection_watchdog import PROTECTION_STREAM_SCOPE
+from fatty_trader.execution.entry_routing import EntryMode
 from fatty_trader.execution.protection import ProtectionPlan, ProtectionState
 
 
@@ -95,15 +96,12 @@ class BitgetDispatchExecution:
             and not issue.startswith("provider-position-not-uniquely-owned-and-protected")
         )
 
-    async def recover_entry_lifecycles(self) -> int:
-        """GET-only recovery, including consumed reservations and terminal fills.
+    async def recover_entry_lifecycles(self, *, protect_resting_fills: bool = False) -> int:
+        """Reconcile durable owned entries and explicitly report any unprotected fill.
 
-        Readiness means each candidate has an audited provider/protection verdict,
-        NOT permission to admit entries. Missing protection is explicitly escalated
-        in dispatch terminal_reason and the transactional outbox. The injected
-        reader must verify ownership and exact quantity; it must never POST.
-        Without a reader we escalate, never infer protection or repeat placement.
-        Persistence/reconciliation failures propagate and leave readiness false.
+        Recovery is read-only by default. The dispatcher may install the initial
+        protection of a proven resting-limit fill under the normal durable
+        placement claim. No caller may repeat a claimed POST.
         """
         self.recovery_ready = False
         repository = self._dispatch_repository
@@ -185,6 +183,24 @@ class BitgetDispatchExecution:
                     intent, dispatch, expected_quantity
                 )
                 if (
+                    protect_resting_fills
+                    and intent.order_type == "limit"
+                    and intent.dispatch_id == dispatch.id
+                    and expected_quantity == result.filled_qty
+                    and intent.provider_order_id
+                    and intent.provider_fill_ids
+                    and not any(fid.startswith("status-derived:") for fid in intent.provider_fill_ids)
+                    and protection.reason == "missing-stop-loss"
+                    and protection.observed_quantity == expected_quantity
+                    and not self._store.protection_intents(client_oid)
+                ):
+                    # Resting entries first acquire exposure in this loop. The exact
+                    # fill and position read prove this is the original entry; the
+                    # atomic protection claim still fences retries and restarts.
+                    protection = await self._execution.protect_filled_position(
+                        intent, self._protection_plan(dispatch, intent, expected_quantity), self._store
+                    )
+                if (
                     protection.state is ProtectionState.VENUE_PROTECTED
                     and protection.observed_quantity == expected_quantity
                 ):
@@ -199,7 +215,14 @@ class BitgetDispatchExecution:
                 reason
                 not in {"recovery-protection-verified", "recovery-protection-locally-managed"}
                 and status not in {"REJECTED"}
-                and not (limit is not None and result.filled_qty == 0 and status == "ACKNOWLEDGED")
+                and not (
+                    result.filled_qty == 0
+                    and status == "ACKNOWLEDGED"
+                    and (
+                        limit is not None
+                        or (intent.order_type == "limit" and intent.provider_order_id)
+                    )
+                )
             ):
                 issues.append(reason)
             target = {
@@ -924,14 +947,20 @@ class BitgetDispatchExecution:
         if submission.quantity <= 0:
             raise ValueError("dispatch quantity must be positive")
         side = "BUY" if dispatch.direction == Direction.LONG.value else "SELL"
+        route = submission.entry_route
+        is_limit = route.mode is EntryMode.LIMIT_ONLY if route else dispatch.order_type == "LIMIT"
+        if route is not None and is_limit and (
+            route.market_quantity != 0 or route.limit_quantity != submission.quantity
+        ):
+            raise ValueError("limit entry must preserve the entire admitted quantity")
         return LiveIntentRecord(
             exchange=Exchange.BITGET.value,
             client_oid=BitgetDispatchExecution.client_oid(dispatch),
             symbol=dispatch.pair_token,
             side=side,
             requested_qty=submission.quantity,
-            order_type=dispatch.order_type.lower(),
-            limit_price=dispatch.entry_price if dispatch.order_type == "LIMIT" else None,
+            order_type="limit" if is_limit else "market",
+            limit_price=(route.limit_price if route else dispatch.entry_price) if is_limit else None,
             planned_leverage=submission.effective_leverage,
             planned_margin_usdt=submission.planned_margin_usdt,
             planned_notional_usdt=submission.planned_notional_usdt,
@@ -940,6 +969,7 @@ class BitgetDispatchExecution:
             margin_reservation_id=submission.margin_reservation_id,
             planned_stop_loss=submission.planned_stop_loss,
             planned_take_profits=submission.planned_take_profits,
+            dispatch_id=dispatch.id if is_limit else None,
         )
 
     @staticmethod

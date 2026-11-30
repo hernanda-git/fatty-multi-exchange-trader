@@ -429,3 +429,28 @@ def test_migrations_are_idempotent_and_pending_only(postgres_db: Any) -> None:
         assert kept == (1,)
         versions = conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
         assert [row[0] for row in versions] == [v for v, _ in MIGRATIONS]
+
+
+def test_stop_only_native_plan_is_distinct_from_missing_plan(postgres_db: Any) -> None:
+    from fatty_trader.storage.migrations import apply_migrations
+    from fatty_trader.storage.schema import apply_initial_schema
+
+    conn = postgres_db
+    with conn.cursor() as cur:
+        apply_initial_schema(cur)
+        apply_migrations(cur)
+    conn.execute(
+        "INSERT INTO live_order_intents (id, exchange, client_order_id, symbol, side, role,"
+        " state, requested_qty, planned_stop_loss, planned_take_profits)"
+        " VALUES (%s, 'bitget', 'stop-only', 'BTCUSDT', 'BUY', 'ENTRY', 'requested', 1,"
+        " 59067, '[]'::jsonb)",
+        (uuid4(),),
+    )
+    assert conn.execute(
+        "SELECT planned_take_profits FROM live_order_intents WHERE client_order_id='stop-only'"
+    ).fetchone() == ([],)
+    with pytest.raises(Exception, match="intent_protection_plan_pair"), conn.transaction():
+        conn.execute(
+            "UPDATE live_order_intents SET planned_take_profits=NULL"
+            " WHERE client_order_id='stop-only'"
+        )

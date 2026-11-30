@@ -44,7 +44,6 @@ def test_entry_submission_is_immutable_and_carries_all_sizing_evidence() -> None
         ("margin_mode", "crossed"),
         ("observed_at", datetime(2026, 9, 23)),
         ("planned_stop_loss", Decimal("NaN")),
-        ("planned_take_profits", ()),
         ("planned_take_profits", (Decimal("Infinity"),)),
     ],
 )

@@ -582,6 +582,20 @@ MIGRATIONS: Final = [
         );
         """,
     ),
+    (
+        42,
+        """
+        -- An empty array is an explicit stop-only plan, unlike a missing plan.
+        ALTER TABLE live_order_intents DROP CONSTRAINT intent_protection_plan_pair;
+        ALTER TABLE live_order_intents ADD CONSTRAINT intent_protection_plan_pair CHECK (
+            (planned_stop_loss IS NULL AND planned_take_profits IS NULL) OR
+            (planned_stop_loss IS NOT NULL AND planned_stop_loss > 0
+             AND planned_stop_loss < 'Infinity'::numeric
+             AND planned_take_profits IS NOT NULL
+             AND jsonb_typeof(planned_take_profits)='array')
+        );
+        """,
+    ),
 ]
 # Error fragments that mean "this DDL was already applied" on PostgreSQL
 # (psycopg raises them as UniqueViolation/DuplicateTable etc.) and SQLite.

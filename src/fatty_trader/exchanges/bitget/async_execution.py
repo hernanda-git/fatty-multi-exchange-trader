@@ -359,14 +359,18 @@ class AsyncBitgetExecution:
                     and result.filled_qty > expected_quantity
                 ):
                     expected_quantity = result.filled_qty
+                filled_quantity = expected_quantity
                 if store is not None and hasattr(store, "remaining_owned_quantity"):
                     try:
                         expected_quantity = store.remaining_owned_quantity(intent.client_oid)
                     except Exception:
                         pass
-                margin_tolerance = max(
-                    Decimal("0.10"), intent.planned_margin_usdt * Decimal("0.10")
-                )
+                expected_margin = intent.planned_margin_usdt
+                if Decimal("0") < expected_quantity < filled_quantity:
+                    # A verified reduce-only close changes the protected residual, not
+                    # the original reservation. Compare like quantities after TP1.
+                    expected_margin = expected_margin * expected_quantity / filled_quantity
+                margin_tolerance = max(Decimal("0.10"), expected_margin * Decimal("0.10"))
                 if (
                     position.leverage != Decimal(intent.planned_leverage)
                     or mode != intent.margin_mode
@@ -375,15 +379,17 @@ class AsyncBitgetExecution:
                 elif position.margin_usdt is None:
                     status, reason = "unavailable", "provider-margin-unavailable"
                 elif (
+                    intent.dispatch_id is not None or expected_quantity != filled_quantity
+                ) and position.quantity != expected_quantity:
+                    status, reason = "mismatch", "owned-position-quantity-mismatch"
+                elif (
                     intent.dispatch_id is not None
                     and position.margin_usdt <= intent.planned_margin_usdt + margin_tolerance
                 ):
                     status, reason = "within_tolerance", "split-filled-margin-within-reserved-cap"
-                elif intent.dispatch_id is not None and position.quantity != expected_quantity:
-                    status, reason = "mismatch", "split-position-quantity-mismatch"
-                elif position.margin_usdt == intent.planned_margin_usdt:
+                elif position.margin_usdt == expected_margin:
                     status, reason = "matched", None
-                elif abs(position.margin_usdt - intent.planned_margin_usdt) <= margin_tolerance:
+                elif abs(position.margin_usdt - expected_margin) <= margin_tolerance:
                     status, reason = "within_tolerance", "margin-rounding-or-fee-tolerance"
                 else:
                     status, reason = "mismatch", "margin-mismatch"

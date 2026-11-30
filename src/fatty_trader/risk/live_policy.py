@@ -27,8 +27,8 @@ Pipeline (fail-closed, deterministic):
    against the estimated liq price, else skip. Missing MM tiers raises
    (hard failure from the liquidation module).
 6. Exact 25/75 routes use a total quantity quantum of ``4 * size_step`` and each
-   child's planned price for its minimum notional. Combined margin/liquidation
-   valuation continues to use the conservative ``entry`` input.
+   child's planned price for its minimum notional. The conservative ``entry``
+   values combined margin, while the worst leg for the trade side guards SL.
 """
 
 from __future__ import annotations
@@ -149,7 +149,8 @@ class LiveSizingInput(BaseModel):
     """Inputs for one live sizing decision.
 
     Supply both split prices only for the exact 25/75 route; ``entry`` remains
-    the conservative combined reservation and liquidation valuation price.
+    the conservative combined reservation price. ``limit_only`` selects the
+    limit-order quantity ceiling for a single leg.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True, frozen=True)
@@ -164,6 +165,7 @@ class LiveSizingInput(BaseModel):
     stop_loss: Decimal | None = Field(default=None, gt=0)
     atr: Decimal | None = Field(default=None, gt=0)
     taker_fee_rate: Decimal = Field(default=Decimal("0.0006"), ge=0)
+    limit_only: bool = False
     split_market_price: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
     split_limit_price: Decimal | None = Field(default=None, gt=0, allow_inf_nan=False)
 
@@ -171,6 +173,8 @@ class LiveSizingInput(BaseModel):
     def validate_split_prices(self) -> LiveSizingInput:
         if (self.split_market_price is None) != (self.split_limit_price is None):
             raise ValueError("split market and limit prices must be supplied together")
+        if self.limit_only and self.split_market_price is not None:
+            raise ValueError("limit-only sizing cannot use split prices")
         return self
 
 
@@ -242,11 +246,13 @@ def _plan_at_leverage(
     leverage: int,
     margin: Decimal,
     rounded_entry: Decimal,
+    guard_entry: Decimal,
     required: Decimal,
     cap: Decimal | None,
     direction: Direction,
     stop: Decimal,
     taker_fee_rate: Decimal,
+    limit_only: bool,
     split_market_price: Decimal | None,
     split_limit_price: Decimal | None,
 ) -> tuple[Decimal, Decimal, Decimal, Decimal] | str:
@@ -264,11 +270,12 @@ def _plan_at_leverage(
     raw_qty = (margin * leverage) / per_qty
     quantity_step = meta.size_step * (4 if split_market_price is not None else 1)
     qty = round_qty_to_step(raw_qty, quantity_step)
-    if meta.max_market_order_qty is not None:
-        market_ceiling = round_qty_to_step(meta.max_market_order_qty, meta.size_step)
+    maximum = meta.max_order_qty if limit_only else meta.max_market_order_qty
+    if maximum is not None:
+        ceiling = round_qty_to_step(maximum, meta.size_step)
         if split_market_price is not None:
-            market_ceiling *= 4
-        qty = min(qty, market_ceiling)
+            ceiling *= 4
+        qty = min(qty, ceiling)
     if split_limit_price is not None and meta.max_order_qty is not None:
         # Floor the LIMIT child on 3s, then derive its matching market child.
         # This avoids an inexact 4/3 ceiling before total-grid quantization.
@@ -305,19 +312,24 @@ def _plan_at_leverage(
     notional = qty * per_qty
     if notional < required:
         return _MIN_NOTIONAL_FAILURE
+    guard_margin = (
+        actual_margin
+        if guard_entry == rounded_entry
+        else qty * guard_entry * meta.contract_value / leverage
+    )
     liq = estimate_liquidation_price(
         direction=direction,
-        entry=rounded_entry,
+        entry=guard_entry,
         quantity=qty,
         leverage=leverage,
-        margin_usdt=actual_margin,
+        margin_usdt=guard_margin,
         mm_tiers=meta.mm_tiers,
         taker_fee_rate=taker_fee_rate,
         contract_multiplier=meta.contract_value,
     )
     if not check_sl_before_liquidation(
         direction=direction,
-        entry=rounded_entry,
+        entry=guard_entry,
         stop_loss=stop,
         liquidation_price=liq,
         buffer=risk.liquidation_buffer,
@@ -336,6 +348,7 @@ def _select_plan(
     risk: BitgetLiveRiskConfig,
     margin: Decimal,
     rounded_entry: Decimal,
+    guard_entry: Decimal,
     required: Decimal,
     cap: Decimal | None,
     direction: Direction,
@@ -343,6 +356,7 @@ def _select_plan(
     taker_fee_rate: Decimal,
     low: int,
     high: int,
+    limit_only: bool,
     split_market_price: Decimal | None,
     split_limit_price: Decimal | None,
 ) -> tuple[_Plan | None, list[str]]:
@@ -359,10 +373,12 @@ def _select_plan(
             leverage=leverage,
             margin=margin,
             rounded_entry=rounded_entry,
+            guard_entry=guard_entry,
             required=required,
             cap=cap,
             direction=direction,
             stop=stop,
+            limit_only=limit_only,
             taker_fee_rate=taker_fee_rate,
             split_market_price=split_market_price,
             split_limit_price=split_limit_price,
@@ -442,6 +458,12 @@ def plan_live_position(data: LiveSizingInput) -> LiveSizingDecision:
         return _skip(f"no live leverage in [{low}, {high}] for symbol max")
 
     rounded_entry = round_price_to_tick(data.entry, data.meta.price_tick)
+    guard_entry = rounded_entry
+    if data.split_market_price is not None and data.split_limit_price is not None:
+        # The higher price caps combined margin, but the lower execution price
+        # gives a SHORT its least stop-to-liquidation headroom.
+        worst_entry = max if data.direction is Direction.LONG else min
+        guard_entry = worst_entry(rounded_entry, data.split_market_price, data.split_limit_price)
     required = _required_notional(data.meta, rounded_entry)
     margin = data.risk.allocation_pct * data.available_usdt
     # The cap is a ceiling on the allocation, not a substitute for it: taking the
@@ -461,6 +483,7 @@ def plan_live_position(data: LiveSizingInput) -> LiveSizingDecision:
             risk=data.risk,
             margin=search_margin,
             rounded_entry=rounded_entry,
+            guard_entry=guard_entry,
             required=required,
             cap=cap,
             direction=data.direction,
@@ -468,6 +491,7 @@ def plan_live_position(data: LiveSizingInput) -> LiveSizingDecision:
             taker_fee_rate=data.taker_fee_rate,
             low=low,
             high=high,
+            limit_only=data.limit_only,
             split_market_price=data.split_market_price,
             split_limit_price=data.split_limit_price,
         )

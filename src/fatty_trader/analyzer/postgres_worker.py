@@ -10,7 +10,13 @@ from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from fatty_trader.analyzer.codex_runner import CodexRunner, CodexRunResult
-from fatty_trader.analyzer.deterministic_parser import parse_explicit_signal
+from fatty_trader.analyzer.deterministic_parser import (
+    caption_terms,
+    is_declared_stop_only_scalp,
+    parse_explicit_signal,
+    source_entry_rejection,
+    source_scalp_stands_down,
+)
 from fatty_trader.analyzer.image_analysis import (
     analyze_image_json,
     management_from_image_json,
@@ -23,6 +29,7 @@ from fatty_trader.analyzer.trade_management import (
     looks_like_entry_signal,
     parse_source_managements,
 )
+from fatty_trader.domain.models import CanonicalSignal
 from fatty_trader.intake.freshness import ANALYSIS_ELIGIBLE_SQL, SOURCE_ELIGIBLE_SQL
 from fatty_trader.intake.persistence import RawTelegramMessage
 
@@ -38,6 +45,12 @@ FOR UPDATE SKIP LOCKED
 LIMIT %s
 """
 _UPDATE_STATE = "UPDATE telegram_messages SET intake_state = %s WHERE id = %s"
+_UPDATE_REVIEW = """
+UPDATE telegram_messages SET intake_state = 'ANALYZED',
+    entry_rejection_reason = COALESCE(entry_rejection_reason, %s)
+WHERE id = %s
+"""
+_MISSING_CHART_TARGET = "missing-source-chart-target"
 _SIGNAL_INSERT = """
 INSERT INTO canonical_signals
 (id, message_id, revision, pair_token, direction, entry_price, stop_loss, take_profits)
@@ -187,6 +200,53 @@ def _notify_management(
     )
 
 
+def _analyze_media_entry(
+    message: RawTelegramMessage,
+    caption_signal: CanonicalSignal | None,
+    image_result: dict[str, Any] | None,
+    image_failure: str | None,
+) -> AnalysisResult:
+    text = message.raw_text
+    if entry_stands_down(text) or source_scalp_stands_down(text):
+        return AnalysisResult(AnalysisStatus.CODEX_SUCCEEDED, None)
+    # The source's explicit levels are authoritative. A complete caption does
+    # not need vision, whereas an ordinary chart entry needs a readable target.
+    if caption_signal is not None and (
+        caption_signal.take_profits or is_declared_stop_only_scalp(text)
+    ):
+        if image_result is not None and image_failure is None:
+            image_signal = signal_from_image_json(
+                image_result, message_id=message.message_id, source_revision=message.revision_hash
+            )
+            if image_signal == caption_signal.model_copy(
+                update={"source_revision": message.revision_hash}
+            ):
+                return AnalysisResult(AnalysisStatus.CODEX_SUCCEEDED, caption_signal)
+        return AnalysisResult(
+            AnalysisStatus.FALLBACK_ACCEPTED,
+            caption_signal,
+            image_failure or "accepted explicit source caption",
+        )
+    if image_result is not None and image_failure is None:
+        signal = signal_from_image_json(
+            image_result,
+            message_id=message.message_id,
+            source_revision=message.revision_hash,
+            original_text=text,
+        )
+        if signal is not None:
+            return AnalysisResult(AnalysisStatus.CODEX_SUCCEEDED, signal)
+        if str((image_result.get("setup") or {}).get("action") or "").upper() == "ENTER":
+            return AnalysisResult(AnalysisStatus.MANUAL_REVIEW, None, _MISSING_CHART_TARGET)
+    if caption_signal is not None or caption_terms(text).direction is not None:
+        return AnalysisResult(AnalysisStatus.MANUAL_REVIEW, None, _MISSING_CHART_TARGET)
+    if image_failure or image_result is None:
+        return AnalysisResult(
+            AnalysisStatus.MANUAL_REVIEW, None, image_failure or "source-chart-unavailable"
+        )
+    return AnalysisResult(AnalysisStatus.CODEX_SUCCEEDED, None)
+
+
 def process_received_batch(
     connection_factory: Callable[[], Any],
     *,
@@ -257,7 +317,17 @@ def process_received_batch(
                     **eligibility,
                 )
                 cursor.execute("SAVEPOINT analyzer_message")
+                source_veto = entry_stands_down(message.raw_text) or source_scalp_stands_down(
+                    message.raw_text
+                )
+                source_rejection = source_entry_rejection(message.raw_text)
+                block_management = source_veto or source_rejection is not None
                 try:
+                    caption_signal = (
+                        parse_explicit_signal(message.raw_text, message_id=message.message_id)
+                        if message.has_media and not block_management
+                        else None
+                    )
                     # Management instructions are deterministic and time-critical:
                     # the channel's "close $RAVE here -0.5R" (LIVE 2026-11-20) was
                     # enrolled 24s after receipt, and the venue stop executed 12s
@@ -266,7 +336,8 @@ def process_received_batch(
                     # announcements keep the full analyzer path.
                     fast_managements = (
                         []
-                        if entry_stands_down(message.raw_text)
+                        if block_management
+                        or caption_signal is not None
                         or looks_like_entry_signal(message.raw_text)
                         else parse_source_managements(message.raw_text)
                     )
@@ -303,9 +374,10 @@ def process_received_batch(
                             (message_uuid,),
                         )
                         if cursor.fetchone() is None:
-                            source_veto = entry_stands_down(message.raw_text)
                             managements = (
-                                [] if source_veto else parse_source_managements(message.raw_text)
+                                []
+                                if block_management or caption_signal is not None
+                                else parse_source_managements(message.raw_text)
                             )
                             if managements:
                                 symbols = [
@@ -337,7 +409,13 @@ def process_received_batch(
                             continue
                     image_result: dict[str, Any] | None = None
                     image_status: str | None = None
-                    if image_analysis_enabled and message.has_media and message.media_path:
+                    image_failure: str | None = None
+                    if (
+                        source_rejection is None
+                        and image_analysis_enabled
+                        and message.has_media
+                        and message.media_path
+                    ):
                         try:
                             image_result = analyze_image_json(
                                 text=message.raw_text,
@@ -364,68 +442,22 @@ def process_received_batch(
                         )
                         if image_failure:
                             _alert_vision_failure(cursor, message.message_id, str(image_failure))
-                            # A failed image is not successful analysis. Accept only explicit
-                            # source text; no second model call or implicit market-price I/O.
-                            explicit_signal = parse_explicit_signal(
-                                message.raw_text,
-                                message_id=message.message_id,
-                                market_price_lookup=lambda _: None,
-                            )
-                            result = AnalysisResult(
-                                AnalysisStatus.FALLBACK_ACCEPTED
-                                if explicit_signal is not None
-                                else AnalysisStatus.MANUAL_REVIEW,
-                                explicit_signal,
-                                str(image_failure),
-                            )
-                        else:
-                            image_signal = signal_from_image_json(
-                                image_result,
-                                message_id=message.message_id,
-                                source_revision=revision,
-                            )
-                            if image_signal is None and not entry_stands_down(message.raw_text):
-                                setup_action = str(
-                                    (image_result.get("setup") or {}).get("action") or ""
-                                ).upper()
-                                if setup_action == "ENTER" or not setup_action:
-                                    explicit_signal = parse_explicit_signal(
-                                        message.raw_text,
-                                        message_id=message.message_id,
-                                        market_price_lookup=lambda _: None,
-                                    )
-                                    if explicit_signal is not None:
-                                        result = AnalysisResult(
-                                            AnalysisStatus.FALLBACK_ACCEPTED,
-                                            explicit_signal,
-                                            "image produced no signal; accepted text fallback",
-                                        )
-                                    else:
-                                        result = AnalysisResult(
-                                            AnalysisStatus.CODEX_SUCCEEDED,
-                                            None,
-                                        )
-                                else:
-                                    result = AnalysisResult(
-                                        AnalysisStatus.CODEX_SUCCEEDED,
-                                        None,
-                                    )
-                            elif image_signal is None:
-                                result = AnalysisResult(
-                                    AnalysisStatus.CODEX_SUCCEEDED,
-                                    None,
-                                )
-                            else:
-                                result = AnalysisResult(
-                                    AnalysisStatus.CODEX_SUCCEEDED,
-                                    image_signal,
-                                )
+                    if source_rejection is not None:
+                        result = AnalysisResult(AnalysisStatus.MANUAL_REVIEW, None, source_rejection)
+                    elif message.has_media:
+                        result = _analyze_media_entry(
+                            message, caption_signal, image_result, image_failure
+                        )
                     else:
                         result = analyze_with_fallback(
                             text=message.raw_text,
                             message_id=message.message_id,
                             codex_runner=_runner_callable(analysis_runner),
                         )
+                    review_reason = source_rejection
+                    if result.failure_class == _MISSING_CHART_TARGET:
+                        review_reason = _MISSING_CHART_TARGET
+                    block_management = block_management or review_reason is not None
                     if len(row) >= 14:
                         cursor.execute(
                             "SELECT 1 FROM telegram_messages tm WHERE tm.id = %s AND "
@@ -433,9 +465,10 @@ def process_received_batch(
                             (message_uuid,),
                         )
                         if cursor.fetchone() is None:
-                            source_veto = entry_stands_down(message.raw_text)
                             managements = (
-                                [] if source_veto else parse_source_managements(message.raw_text)
+                                []
+                                if block_management or caption_signal is not None
+                                else parse_source_managements(message.raw_text)
                             )
                             if managements:
                                 symbols = [
@@ -465,8 +498,7 @@ def process_received_batch(
                             cursor.execute("RELEASE SAVEPOINT analyzer_message")
                             processed += 1
                             continue
-                    source_veto = entry_stands_down(message.raw_text)
-                    if source_veto:
+                    if source_veto and source_rejection is None:
                         result = AnalysisResult(result.status, None, "source caption stands down")
                     # An entry message is a signal, not a management instruction.
                     # The channel's "longed $TIA here | Sl at 0.3902" form would
@@ -474,7 +506,7 @@ def process_received_batch(
                     managements = _managements_for_message(
                         message.raw_text,
                         signal_present=result.signal is not None,
-                        source_veto=source_veto,
+                        source_veto=block_management,
                         image_result=image_result,
                     )
                     if managements:
@@ -587,7 +619,28 @@ def process_received_batch(
                             ),
                         ),
                     )
-                    cursor.execute(_UPDATE_STATE, ("ANALYZED", message_uuid))
+                    if review_reason is not None:
+                        cursor.execute(_UPDATE_REVIEW, (review_reason, message_uuid))
+                        # Telegram filters no-action signal-analysis cards; explicitly
+                        # deliver source-policy reviews without alerting on chatter.
+                        cursor.execute(
+                            _ANALYSIS_NOTIFICATION_INSERT,
+                            (
+                                uuid4(),
+                                f"analysis-review:{message_uuid}:{revision}",
+                                json.dumps(
+                                    {
+                                        "kind": "system-event",
+                                        "message": (
+                                            f"Source #{message_id} needs manual review: "
+                                            f"{review_reason}. No entry dispatched."
+                                        ),
+                                    }
+                                ),
+                            ),
+                        )
+                    else:
+                        cursor.execute(_UPDATE_STATE, ("ANALYZED", message_uuid))
                 except Exception as exc:  # noqa: BLE001 - one bad message must not kill the batch
                     # Restore transaction usability and erase this row's partial fan-out.
                     cursor.execute("ROLLBACK TO SAVEPOINT analyzer_message")
@@ -606,7 +659,7 @@ def process_received_batch(
                     with suppress(Exception):
                         fallback_managements = (
                             []
-                            if entry_stands_down(message.raw_text)
+                            if block_management
                             else parse_source_managements(message.raw_text)
                         )
                         for fallback_management in fallback_managements:

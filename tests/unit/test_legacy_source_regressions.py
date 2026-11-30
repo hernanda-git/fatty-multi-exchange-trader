@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import json
 from decimal import Decimal
 
+import pytest
+
 from fatty_trader.analyzer.codex_runner import CodexRunResult
-from fatty_trader.analyzer.deterministic_parser import parse_explicit_signal
+from fatty_trader.analyzer.deterministic_parser import (
+    parse_explicit_signal,
+    source_entry_range,
+    source_market_entry,
+)
+from fatty_trader.analyzer.image_analysis import signal_from_image_json
 from fatty_trader.analyzer.integration import AnalysisStatus, analyze_with_fallback
 from fatty_trader.analyzer.trade_management import ManagementAction, parse_source_management
 
@@ -267,3 +275,155 @@ def test_split_decimal_target_is_rejoined() -> None:
     assert signal.entry_price == Decimal("0.192")
     assert signal.take_profits == (Decimal("0.2037"),)
     assert signal.stop_loss == Decimal("0.18815")
+
+
+BTC_SCALP = (
+    "$BTC dumped faster than expected\n\nThe plan still played out\n\n"
+    "Currently I took a long scalp from the 59900 level we mentioned\n\nSl below 59067"
+)
+MMT_CONDITIONAL = (
+    "$MMT shorted here @ 0.202\n\nSl 15 min close above 0.203 or hard sl at 0.2095"
+    "\n\nDon’t go full size so you are able to dca if needed"
+)
+
+
+@pytest.mark.parametrize("prefix", ["", "@everyone "])
+def test_current_btc_scalp_is_an_explicit_stop_only_entry(prefix: str) -> None:
+    result = analyze_with_fallback(
+        text=prefix + BTC_SCALP,
+        message_id=16633,
+        codex_runner=lambda _: CodexRunResult(False, True, False, 1, "unavailable", "", ""),
+    )
+    assert result.status is AnalysisStatus.FALLBACK_ACCEPTED
+    signal = result.signal
+    assert signal is not None
+    assert (signal.pair_token, signal.direction.value) == ("BTC", "LONG")
+    assert (signal.entry_price, signal.stop_loss) == (Decimal("59900"), Decimal("59067"))
+    assert signal.take_profits == ()
+    assert not source_market_entry(prefix + BTC_SCALP)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "$BTC watch zone for a possible long at 59900\n\nSl below 59067",
+        BTC_SCALP.replace("Currently I took", "Yesterday I took"),
+        BTC_SCALP.replace("Currently I took", "$ETH update\nCurrently I took"),
+    ],
+)
+def test_watch_and_recap_are_not_entries_even_if_the_model_uses_their_prices(text: str) -> None:
+    model = {"actionable": True, "pair": "BTC", "side": "LONG", "entry": 59900, "stop_loss": 59067}
+    assert parse_explicit_signal(text, message_id=16633) is None
+    result = analyze_with_fallback(
+        text=text,
+        message_id=16633,
+        codex_runner=lambda _: CodexRunResult(True, False, False, 0, None, json.dumps(model), ""),
+    )
+    assert result.signal is None
+
+
+@pytest.mark.parametrize("flattened_stop", ["15", "0.203", "0.2095"])
+def test_unsupported_stop_condition_cannot_be_flattened_by_text_or_vision(flattened_stop: str):
+    parsed = {"asset": "MMT", "side": "SHORT", "entry": "0.202", "stop_loss": flattened_stop}
+    model = {"actionable": True, "pair": "MMT", **parsed}
+    result = analyze_with_fallback(
+        text=MMT_CONDITIONAL,
+        message_id=16625,
+        codex_runner=lambda _: CodexRunResult(True, False, False, 0, None, json.dumps(model), ""),
+    )
+    assert result.status is AnalysisStatus.MANUAL_REVIEW
+    assert result.failure_class == "unsupported-source-stop-condition"
+    assert result.signal is None
+    assert parse_explicit_signal(MMT_CONDITIONAL, message_id=16625) is None
+    assert (
+        signal_from_image_json(
+            {"setup": {"action": "ENTER", **parsed, "take_profits": ["0.18"]}},
+            message_id=16625,
+            source_revision="a" * 64,
+            original_text=MMT_CONDITIONAL,
+        )
+        is None
+    )
+
+
+def test_unsupported_source_size_policy_is_not_automated_even_with_a_hard_stop():
+    text = MMT_CONDITIONAL.replace("15 min close above 0.203 or hard sl at", "at")
+
+    def runner(_):
+        pytest.fail("a model cannot implement the unsupported source sizing policy")
+
+    result = analyze_with_fallback(text=text, message_id=16625, codex_runner=runner)
+    assert result.status is AnalysisStatus.MANUAL_REVIEW
+    assert result.failure_class == "unsupported-source-size-policy"
+    assert result.signal is None
+
+
+@pytest.mark.parametrize(
+    "text,edges",
+    [
+        ("#INIT $INIT LONG TRADE\nENTRY: 0.1375 - 0.136\nTP: 0.192\nSL: 0.13185", ("0.1375", "0.136")),
+        ("$ENA SHORT TRADE ENTRY: 0.1036 – 0.105 TARGET: 0.0928 SL: 0.1062", ("0.1036", "0.105")),
+        ("$PEPE short limit around 0.51—0.513\nStoploss at 0.521", ("0.51", "0.513")),
+        ("$PEPE short between 0.51 and 0.513\nStoploss at 0.521", ("0.51", "0.513")),
+    ],
+)
+def test_source_entry_range_keeps_both_prices_in_written_order(text, edges):
+    assert source_entry_range(text) == tuple(map(Decimal, edges))
+    signal = parse_explicit_signal(text, message_id=16629)
+    assert signal is not None
+    assert signal.entry_price == Decimal(edges[0])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "$VVV LONG TRADE ENTRY: 25 TARGET: 26.8 - 31 STOPLOSS: 24.115",
+        "$BTC LTF: watching the range between 59900 - 63200",
+        "$PEPE short here @ 0.51\nSL 0.521 - 0.525",
+        "$PEPE short between 0.51 and 0.513 and 0.516\nSL 0.521",
+        "$PEPE short between 0 and 0.513\nSL 0.521",
+    ],
+)
+def test_non_entry_or_ambiguous_range_does_not_become_a_routing_band(text):
+    assert source_entry_range(text) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "$ENA long, sl below 0.27845",
+        "$PENGU shorted here @ 0.004285 area\n\nSL above 0.004372",
+        "$SNDK longing here at daily support\n\nSl below 2.25",
+        "Longing $BTC here around 64000\n\nStoploss: 63000",
+        "#Q $Q SHORT TRADE MARKET",
+    ],
+)
+def test_immediate_market_declarations_are_not_bounded_point_entries(text):
+    assert source_market_entry(text)
+
+
+def test_codex_cannot_replace_range_first_price_or_drop_explicit_target():
+    text = "$VVV LONG TRADE ENTRY: 25 - 24.9 TARGET: 26.8 - 31 STOPLOSS: 24.115"
+    model = {
+        "actionable": True,
+        "pair": "VVV",
+        "side": "LONG",
+        "entry": 24.9,
+        "stop_loss": 24.115,
+        "take_profits": [26.8],
+    }
+    result = analyze_with_fallback(
+        text=text,
+        message_id=16611,
+        codex_runner=lambda _: CodexRunResult(True, False, False, 0, None, json.dumps(model), ""),
+    )
+    assert result.status is AnalysisStatus.FALLBACK_ACCEPTED
+    assert result.signal is not None
+    assert result.signal.entry_price == Decimal("25")
+    assert result.signal.take_profits == (Decimal("26.8"), Decimal("31"))
+
+
+def test_repeated_positive_range_edge_stays_a_bounded_price():
+    text = "$PEPE shorted here at 0.51 - 0.51\nSL above 0.52"
+    assert source_entry_range(text) == (Decimal("0.51"), Decimal("0.51"))
+    assert not source_market_entry(text)

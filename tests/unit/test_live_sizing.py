@@ -657,6 +657,33 @@ def test_full_market_ignores_limit_maximum_and_uses_market_step() -> None:
     assert decision.margin_usdt == Decimal("0.11")
 
 
+def test_limit_only_ignores_market_ceiling_and_floors_the_limit_maximum() -> None:
+    decision = plan_live_position(
+        make_input(
+            limit_only=True,
+            meta=make_meta(max_order_qty=Decimal("2.0005"), max_market_order_qty=Decimal("0.05")),
+        )
+    )
+    assert decision.accepted
+    assert decision.quantity == Decimal("2.000")
+    assert decision.margin_usdt == Decimal("10")
+    assert decision.notional_usdt == Decimal("200")
+
+
+def test_short_split_reserves_at_higher_price_but_guards_the_lower_fill() -> None:
+    decision = plan_live_position(
+        make_input(
+            direction=Direction.SHORT,
+            stop_loss=Decimal("103.8"),
+            split_market_price=Decimal("99.6"),
+            split_limit_price=Decimal("100"),
+            risk=BitgetLiveRiskConfig(min_leverage=20),
+        )
+    )
+    assert not decision.accepted
+    assert decision.reason.startswith("sl-guard")
+
+
 @pytest.mark.parametrize(
     ("market_price", "limit_price", "accepted", "reason"),
     [

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
@@ -12,6 +13,7 @@ from fatty_trader.domain.enums import Direction
 from fatty_trader.domain.models import BitgetLiveRiskConfig
 from fatty_trader.execution.bitget_dispatch_repository import BitgetDispatch
 from fatty_trader.execution.bitget_dispatcher import BitgetAdmission
+from fatty_trader.execution.entry_routing import EntryMode
 from fatty_trader.risk.live_policy import LiveSizingInput, plan_live_position
 from fatty_trader.risk.sizing import MMTier, SymbolMetadata
 from fatty_trader.service import _bitget_dispatch_preflight
@@ -42,7 +44,7 @@ class Venue:
         )
 
     async def preflight(self, symbol: str):
-        assert symbol in {"PENDLEUSDT", "PEPEUSDT"}
+        assert symbol == self.snapshot.metadata.symbol
         return self.snapshot
 
     async def active_position_snapshot(self):
@@ -191,8 +193,6 @@ async def test_production_preflight_uses_authoritative_active_position_count() -
     "source,offset", [("account", -60), ("account", 60), ("positions", -60), ("positions", 60)]
 )
 async def test_stale_or_future_evidence_cannot_reserve(source, offset):
-    from datetime import timedelta
-
     venue = Venue()
     stamp = datetime.now(UTC) + timedelta(seconds=offset)
     if source == "account":
@@ -236,8 +236,6 @@ def test_invalid_admission_policy_refuses_before_venue_reads(key, value):
 
 @pytest.mark.asyncio
 async def test_one_snapshot_supplies_duplicate_symbols_and_explicit_policy():
-    from datetime import timedelta
-
     venue = Venue()
     stamp = datetime.now(UTC) - timedelta(seconds=1)
     calls = 0
@@ -272,8 +270,6 @@ async def test_one_snapshot_supplies_duplicate_symbols_and_explicit_policy():
 
 @pytest.mark.asyncio
 async def test_preflight_validates_and_carries_tick_prices_without_rewriting_source(monkeypatch):
-    from dataclasses import replace
-
     from fatty_trader.risk import live_policy
 
     dispatch = replace(
@@ -297,7 +293,7 @@ async def test_preflight_validates_and_carries_tick_prices_without_rewriting_sou
 
     assert seen == [Decimal("2.2501")]
     assert admission.submission.planned_stop_loss == Decimal("2.2501")
-    assert admission.submission.planned_take_profits == (Decimal("2.6001"), Decimal("2.7000"))
+    assert admission.submission.planned_take_profits == (Decimal("2.7000"),)
     assert dispatch.stop_loss == Decimal("2.25005")
     assert dispatch.take_profits == (Decimal("2.60005"), Decimal("2.70004"))
 
@@ -308,12 +304,11 @@ async def test_preflight_validates_and_carries_tick_prices_without_rewriting_sou
     [
         ("2.31996", ("2.60",)),
         ("2.25", ("2.32004",)),
+        ("2.25", ("2.32004", "2.60")),
         ("2.25", ("2.60001", "2.60004")),
     ],
 )
 async def test_rounded_invalid_geometry_is_rejected_before_reservation(stop, targets):
-    from dataclasses import replace
-
     reservations = Reservations()
     dispatch = replace(
         _dispatch(),
@@ -331,8 +326,6 @@ async def test_rounded_invalid_geometry_is_rejected_before_reservation(stop, tar
 
 @pytest.mark.asyncio
 async def test_stop_rounded_across_liquidation_buffer_is_rejected_before_reservation(monkeypatch):
-    from dataclasses import replace
-
     from fatty_trader.domain.enums import Direction
     from fatty_trader.domain.models import BitgetLiveRiskConfig
     from fatty_trader.risk import live_policy
@@ -368,11 +361,9 @@ async def test_stop_rounded_across_liquidation_buffer_is_rejected_before_reserva
 
 
 @pytest.mark.asyncio
-async def test_recent_departed_entry_admits_full_market_with_actual_risk_values():
-    from dataclasses import replace
-
+async def test_recent_departed_entry_admits_exact_split_with_actual_risk_values():
     venue = Venue()
-    venue.snapshot.current_price = Decimal("2.34")
+    venue.snapshot.current_price = Decimal("2.33")
     venue.snapshot.metadata = venue.snapshot.metadata.model_copy(
         update={
             "size_step": Decimal("0.1"),
@@ -380,7 +371,11 @@ async def test_recent_departed_entry_admits_full_market_with_actual_risk_values(
             "min_notional": Decimal("1"),
         }
     )
-    dispatch = replace(_dispatch(), source_received_at=datetime.now(UTC))
+    dispatch = replace(
+        _dispatch(),
+        source_received_at=datetime.now(UTC),
+        source_text="#PENDLE LONG TRADE\nENTRY: 2.32\nTARGET: 2.60\nSL: 2.25",
+    )
     reservations = Reservations()
     admission = await _bitget_dispatch_preflight(
         venue,
@@ -389,19 +384,65 @@ async def test_recent_departed_entry_admits_full_market_with_actual_risk_values(
     )(dispatch)
 
     submission = admission.submission
-    assert submission.quantity == Decimal("9.4")
-    assert submission.entry_route.market_quantity == Decimal("9.4")
-    assert submission.entry_route.limit_quantity == Decimal("0")
-    assert submission.planned_notional_usdt == Decimal("21.996")
-    assert submission.planned_margin_usdt == Decimal("1.0998")
+    assert submission.quantity == Decimal("9.2")
+    assert submission.entry_route.mode is EntryMode.SPLIT_MARKET_LIMIT
+    assert submission.entry_route.market_quantity == Decimal("2.3")
+    assert submission.entry_route.limit_quantity == Decimal("6.9")
+    assert submission.entry_route.limit_price == Decimal("2.32")
+    assert submission.planned_notional_usdt == Decimal("21.436")
+    assert submission.planned_margin_usdt == Decimal("1.0718")
     assert reservations.kwargs is not None
-    assert reservations.kwargs["planned_margin_usdt"] == Decimal("1.0998")
+    assert reservations.kwargs["planned_margin_usdt"] == Decimal("1.0718")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mark,age,order_type,reason",
+    [
+        ("2.31", 5, "MARKET", "awaiting-entry-limit"),
+        ("2.34", 5, "MARKET", "frontrun-beyond-threshold-limit"),
+        ("2.33", 61, "MARKET", "passed-entry-not-recent"),
+        ("2.33", 5, "LIMIT", "explicit-manual-limit"),
+    ],
+)
+async def test_limit_routes_size_on_limit_price_and_limit_maximum(mark, age, order_type, reason):
+    venue = Venue()
+    venue.snapshot.current_price = Decimal(mark)
+    venue.snapshot.metadata = venue.snapshot.metadata.model_copy(
+        update={
+            "size_step": Decimal("0.1"),
+            "min_order_qty": Decimal("0.1"),
+            "max_market_order_qty": Decimal("0.1"),
+            "max_order_qty": Decimal("8.75"),
+        }
+    )
+    dispatch = replace(
+        _dispatch(),
+        source_received_at=datetime.now(UTC) - timedelta(seconds=age),
+        source_text="#PENDLE LONG TRADE\nENTRY: 2.32\nTARGET: 2.60\nSL: 2.25",
+        order_type=order_type,
+        is_manual=order_type == "LIMIT",
+    )
+    admission = await _bitget_dispatch_preflight(
+        venue,
+        {
+            "BITGET_MAX_MARGIN_PER_TRADE_USDT": "1.1",
+            "BITGET_JUST_DEPARTED_WINDOW_SECONDS": "120",
+        },
+        reservation_repository=Reservations(),
+    )(dispatch)
+
+    submission = admission.submission
+    assert submission.entry_route.mode is EntryMode.LIMIT_ONLY
+    assert submission.entry_route.reason == reason
+    assert submission.entry_route.market_quantity == 0
+    assert submission.entry_route.limit_quantity == Decimal("8.7")
+    assert submission.entry_route.limit_price == dispatch.entry_price
+    assert submission.planned_notional_usdt == Decimal("20.184")
 
 
 @pytest.mark.asyncio
 async def test_fixed_two_usdt_margin_sizes_at_two_and_admits():
-    from dataclasses import replace
-
     venue = Venue()
     venue.snapshot.current_price = Decimal("2.34")
     venue.snapshot.metadata = venue.snapshot.metadata.model_copy(
@@ -434,8 +475,6 @@ async def test_fixed_two_usdt_margin_sizes_at_two_and_admits():
 
 @pytest.mark.asyncio
 async def test_longing_here_signal_always_admits_full_market_and_zero_limit():
-    from dataclasses import replace
-
     venue = Venue()
     venue.snapshot.metadata = venue.snapshot.metadata.model_copy(
         update={
@@ -447,6 +486,7 @@ async def test_longing_here_signal_always_admits_full_market_and_zero_limit():
     venue.snapshot.current_price = Decimal("2.34")
     dispatch = replace(
         _dispatch(),
+        take_profits=(),
         source_received_at=datetime.now(UTC),
         source_text="$PENDLE longing here at daily support\n\nSl: 2.25",
     )
@@ -458,17 +498,14 @@ async def test_longing_here_signal_always_admits_full_market_and_zero_limit():
     )(dispatch)
 
     submission = admission.submission
-    from fatty_trader.execution.entry_routing import EntryMode
-
     assert submission.entry_route.mode is EntryMode.FULL_MARKET
     assert submission.entry_route.limit_quantity == Decimal("0")
     assert submission.entry_route.market_quantity == submission.quantity
+    assert submission.planned_take_profits == ()
 
 
 @pytest.mark.asyncio
 async def test_pepe_100x_multiplier_discrepancy_preflight_admission_success():
-    from dataclasses import replace
-
     venue = Venue()
     venue.snapshot.metadata = SymbolMetadata(
         symbol="PEPEUSDT",
@@ -509,6 +546,81 @@ async def test_pepe_100x_multiplier_discrepancy_preflight_admission_success():
     assert submission.planned_margin_usdt <= Decimal("1.1")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "direction,stop,target,limit",
+    [
+        ("LONG", "0.0004902", "0.000575", "0.0000050200"),
+        ("SHORT", "0.000511", "0.00045", "0.0000050100"),
+    ],
+)
+async def test_price_scaling_and_inward_tick_rounding_keep_original_entry_band(
+    direction, stop, target, limit
+):
+    venue = Venue()
+    venue.snapshot.metadata = venue.snapshot.metadata.model_copy(
+        update={
+            "symbol": "PEPEUSDT",
+            "price_precision": 10,
+            "price_tick": Decimal("0.0000000001"),
+            "size_step": Decimal("1000"),
+            "min_order_qty": Decimal("1000"),
+        }
+    )
+    venue.snapshot.current_price = Decimal("0.0000050187")
+    source_text = (
+        f"#PEPE $PEPE {direction} TRADE\n"
+        f"ENTRY: 0.000502006 - 0.000500994\nTARGET: {target}\nSTOPLOSS: {stop}"
+    )
+    dispatch = replace(
+        _dispatch(),
+        pair_token="PEPEUSDT",
+        direction=direction,
+        entry_price=Decimal("0.000502006"),
+        stop_loss=Decimal(stop),
+        take_profits=(Decimal(target),),
+        source_received_at=datetime.now(UTC),
+        source_text=source_text,
+    )
+    admission = await _bitget_dispatch_preflight(
+        venue, {"BITGET_MAX_MARGIN_PER_TRADE_USDT": "1.1"}, reservation_repository=Reservations()
+    )(dispatch)
+
+    submission = admission.submission
+    assert submission.entry_route.mode is EntryMode.LIMIT_ONLY
+    assert submission.entry_route.limit_price == Decimal(limit)
+    assert submission.entry_route.reason == "entry-range-marketable-limit"
+    assert submission.planned_notional_usdt == submission.quantity * Decimal(limit)
+    assert dispatch.entry_price == Decimal("0.000502006")
+    assert dispatch.source_text == source_text
+
+
+@pytest.mark.asyncio
+async def test_vvv_tp1_stays_source_managed_and_only_final_target_is_planned():
+    venue = Venue()
+    venue.snapshot.current_price = Decimal("25.212")
+    venue.snapshot.metadata = venue.snapshot.metadata.model_copy(
+        update={"symbol": "VVVUSDT", "size_step": Decimal("0.01"), "min_order_qty": Decimal("0.01")}
+    )
+    dispatch = replace(
+        _dispatch(),
+        pair_token="VVVUSDT",
+        entry_price=Decimal("25"),
+        stop_loss=Decimal("24.1"),
+        take_profits=(Decimal("26.8"), Decimal("31")),
+        source_received_at=datetime.now(UTC),
+        source_text="#VVV LONG TRADE\nENTRY: 25\nTARGETS: 26.8 - 31\nSL: 24.1",
+    )
+
+    admission = await _bitget_dispatch_preflight(
+        venue, {"BITGET_MAX_MARGIN_PER_TRADE_USDT": "1.1"}, reservation_repository=Reservations()
+    )(dispatch)
+
+    assert admission.submission.entry_route.mode is EntryMode.LIMIT_ONLY
+    assert admission.submission.planned_take_profits == (Decimal("31"),)
+    assert dispatch.take_profits == (Decimal("26.8"), Decimal("31"))
+
+
 def _split_sizing_meta() -> SymbolMetadata:
     """Metadata whose 25% child misses the venue minimum while the total clears it."""
     return SymbolMetadata(
@@ -542,7 +654,7 @@ def _split_sizing(active_positions: int) -> LiveSizingInput:
 def test_split_child_minimum_cannot_be_bypassed_by_total_notional() -> None:
     """The child's own notional decides the split, never the combined total.
 
-    The total clears the venue minimum (21.996 USDT) while the 25% child does not
+    The total clears the venue minimum (21.528 USDT) while the 25% child does not
     (5.382 USDT). An open position forbids the all-in retry, so the decision must be a
     refusal that names the child, with no planned margin or quantity to submit.
     """
@@ -570,12 +682,22 @@ def test_split_child_minimum_flat_lane_retries_all_in_instead_of_bypassing() -> 
 
 
 @pytest.mark.asyncio
-async def test_position_read_crossing_route_window_cannot_expand_full_market_child(monkeypatch):
-    from dataclasses import replace
-    from datetime import timedelta
+async def test_illegal_split_is_rejected_before_reservation_without_market_fallback():
+    venue = Venue()
+    venue.snapshot.metadata = _split_sizing_meta()
+    venue.snapshot.current_price = Decimal("2.33")
+    dispatch = replace(_dispatch(), source_received_at=datetime.now(UTC))
+    reservations = Reservations()
+    with pytest.raises(ValueError, match="split-market-min-notional"):
+        await _bitget_dispatch_preflight(
+            venue, {"BITGET_MAX_MARGIN_PER_TRADE_USDT": "1.1"}, reservation_repository=reservations
+        )(dispatch)
+    assert reservations.kwargs is None
 
+
+@pytest.mark.asyncio
+async def test_position_read_crossing_route_window_cannot_change_split(monkeypatch):
     from fatty_trader import service
-    from fatty_trader.execution import entry_routing
 
     clock = [datetime(2026, 10, 13, tzinfo=UTC)]
 
@@ -588,7 +710,7 @@ async def test_position_read_crossing_route_window_cannot_expand_full_market_chi
 
     venue = Venue()
     venue.snapshot.account.observed_at = clock[0]
-    venue.snapshot.current_price = Decimal("2.34")
+    venue.snapshot.current_price = Decimal("2.33")
     venue.snapshot.metadata = venue.snapshot.metadata.model_copy(
         update={
             "size_step": Decimal("0.1"),
@@ -601,11 +723,11 @@ async def test_position_read_crossing_route_window_cannot_expand_full_market_chi
 
     async def delayed_position_read():
         clock[0] += timedelta(seconds=2)
+        venue.snapshot.current_price = Decimal("2.60")
         return SimpleNamespace(symbols=(), observed_at=clock[0])
 
     venue.active_position_snapshot = delayed_position_read
     monkeypatch.setattr(service, "datetime", ObservedClock)
-    monkeypatch.setattr(entry_routing, "datetime", ObservedClock)
     dispatch = replace(_dispatch(), source_received_at=clock[0] - timedelta(seconds=59))
     admission = await _bitget_dispatch_preflight(
         venue,
@@ -613,13 +735,12 @@ async def test_position_read_crossing_route_window_cannot_expand_full_market_chi
         reservation_repository=Reservations(),
     )(dispatch)
     assert admission.submission.entry_route.market_quantity == Decimal("2.1")
-    assert admission.submission.entry_route.limit_quantity == Decimal("0")
-    assert admission.submission.quantity == Decimal("2.1")
+    assert admission.submission.entry_route.limit_quantity == Decimal("6.3")
+    assert admission.submission.quantity == Decimal("8.4")
+    assert admission.submission.planned_notional_usdt == Decimal("19.572")
 
 
 def _budget_venue_and_dispatch(available: str, equity: str):
-    from dataclasses import replace
-
     venue = Venue()
     venue.snapshot.account.available = Decimal(available)
     venue.snapshot.account.equity = Decimal(equity)
@@ -737,8 +858,6 @@ async def test_fixed_margin_headroom_does_not_shrink_a_budget_below_the_balance(
 @pytest.mark.parametrize("mode", ["PERCENTAGE", "FIXED_USDT"])
 @pytest.mark.parametrize("explicit", [False, True])
 async def test_automated_defaults_do_not_change_manual_margin_or_leverage(mode, explicit):
-    from dataclasses import replace
-
     venue, dispatch = _budget_venue_and_dispatch("3", "0.5")
     dispatch = replace(
         dispatch,
@@ -800,8 +919,6 @@ def test_configured_sizing_cannot_bypass_pinned_safety_policy(key, value, mode):
     ],
 )
 async def test_automated_configuration_cannot_relax_manual_safety_bounds(overrides):
-    from dataclasses import replace
-
     venue, dispatch = _budget_venue_and_dispatch("3", "10")
     reservations = Reservations()
     dispatch = replace(dispatch, is_manual=True, **overrides)

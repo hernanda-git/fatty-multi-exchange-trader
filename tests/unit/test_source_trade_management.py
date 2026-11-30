@@ -323,7 +323,6 @@ def test_explicit_stop_move_carries_the_pinned_price(text: str, expected: str) -
     "text",
     [
         "$SNXX LONG TRADE | ENTRY: 4.24 | TARGET: 5.26 | STOPLOSS: 4.072",
-        "stop loss hit at 4.14 on $SNXX",
         "sl moved to 4.14 on $SNXX, if price holds",
         "$SNXX sl risk 0.5R at sl",
         "SL is below 4.14 on $SNXX",
@@ -416,3 +415,134 @@ def test_owned_half_close_still_routes_to_tp1() -> None:
 
     assert len(updates) == 1
     assert updates[0].action is ManagementAction.TP1_BOOKED
+
+
+@pytest.mark.parametrize(
+    ("text", "symbol"),
+    [
+        pytest.param(
+            "$PENGU closed here for 2R\n\nSo far almost 7R this week from $TAO $BTC $PENGU",
+            "PENGUUSDT",
+            id="pengu-16597",
+        ),
+        pytest.param(
+            "$VVV closed fully here at 18% up\n\n"
+            "I am happy with what I made this week so far:\n\n"
+            "$PENGU 2R\n$BTC 4R\n$WLD -1R\n$TAO 4R\n$PEPE -1R\n"
+            "$VVV 2R at tp1 and just closed fully for 4R in total",
+            "VVVUSDT",
+            id="vvv-16615",
+        ),
+        pytest.param(
+            "close sndk in small profit\n\nGoing to sleep\n\nGoodnight",
+            "SNDKUSDT",
+            id="sndk-16602",
+        ),
+        pytest.param(
+            "$PENGU closed for 2R, so far almost 7R this week from $TAO and $BTC",
+            "PENGUUSDT",
+            id="same-line-recap",
+        ),
+        pytest.param(
+            "closed my $PUMP long, will wait for momentum on $BTC",
+            "PUMPUSDT",
+            id="owned-close-with-unrelated-ticker",
+        ),
+    ],
+)
+def test_close_targets_only_the_position_in_the_instruction(text: str, symbol: str) -> None:
+    updates = parse_source_managements(text)
+
+    assert [(update.symbol, update.action) for update in updates] == [
+        (symbol, ManagementAction.CLOSE)
+    ]
+    assert parse_source_management(text) == updates[0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "close laptop",
+        "close laptop, watching $BTC",
+        "$BTC close my laptop",
+        "closed my $BTC chart",
+        "close it at entry",
+        "close everything in profit",
+        "$BTC close it?",
+        "$BTC probably closing soon",
+        "looking at BTC, might close it later",
+        "if price dips, close my $BTC long",
+        "if price dips:\nclose my $BTC long",
+        "close my $BTC long unless it bounces",
+        "do not close sndk in small profit",
+        "closed my $BTC long yesterday",
+        "$BTC closed for 4R last week",
+        "$BTC 4R at tp1",
+        "this week I made 7R from $BTC and $TAO",
+    ],
+)
+def test_noninstruction_close_and_performance_chatter_abstains(text: str) -> None:
+    assert parse_source_managements(text) == []
+    assert parse_source_management(text) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "$BTC and $ETH closed here",
+        "close my $BTC long and our $ETH short here",
+        "close $BTC here\nexit ETHUSDT now",
+        "close $BTC here; exit ETHUSDT now",
+    ],
+)
+def test_explicitly_scoped_multiple_closes_preserve_all_targets(text: str) -> None:
+    updates = parse_source_managements(text)
+
+    assert [(update.symbol, update.action) for update in updates] == [
+        ("BTCUSDT", ManagementAction.CLOSE),
+        ("ETHUSDT", ManagementAction.CLOSE),
+    ]
+    assert parse_source_management(text) is None
+
+
+def test_management_lines_have_independent_symbol_scope() -> None:
+    updates = parse_source_managements(
+        "close $SNDK here\n$WLD\n$BTC\nTP2 booked\n\n$TAO 3R this week"
+    )
+
+    assert [(update.symbol, update.action) for update in updates] == [
+        ("BTCUSDT", ManagementAction.TP_BOOKED),
+        ("SNDKUSDT", ManagementAction.CLOSE),
+        ("WLDUSDT", ManagementAction.TP_BOOKED),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("text", "symbol"),
+    [
+        pytest.param("SL hit on $PEPE", "PEPEUSDT", id="pepe-16592"),
+        ("$PEPE hit SL, watching $BTC next", "PEPEUSDT"),
+        ("stop loss hit at 4.14 on $SNXX", "SNXXUSDT"),
+    ],
+)
+def test_explicit_source_stop_out_is_scoped_close_management(text: str, symbol: str) -> None:
+    updates = parse_source_managements(text)
+
+    assert [(update.symbol, update.action, update.target_price) for update in updates] == [
+        (symbol, ManagementAction.CLOSE, None)
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "SL hit",
+        "We discussed an SL hit while watching $BTC",
+        "SL hit on $PEPE last week",
+        "If price dips, SL hit on $PEPE",
+        "$PEPE did not hit SL",
+        "SL hit on $PEPE?",
+    ],
+)
+def test_generic_historical_or_conditional_stop_out_is_not_management(text: str) -> None:
+    assert parse_source_managements(text) == []

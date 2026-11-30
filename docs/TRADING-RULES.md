@@ -4,12 +4,15 @@ This document records the owner-selected behavior and the local implementation c
 
 ## Entry and automatic protection
 
-- When an eligible recent source signal has just passed its entry in the trade direction, enter 25% at current market price and leave 75% as a working LIMIT entry at the signal entry. LONG has passed when market is above entry; SHORT when market is below entry. Production routing must use source receipt time and the configured recency window, not just a price-distance heuristic. `route_entry` has a 60-second default recent-source window; effective runtime configuration remains authoritative.
+- When a recent source signal has just passed a single quoted entry in the trade direction, enter 25% at market and leave 75% at the posted limit. The crossing must be within the configured lateness bound and source-receipt window. Otherwise rest the full limit at the quoted entry. Explicit immediate-market instructions without a price band can still use market.
 - Both legs need stable child client order IDs rooted in the canonical dispatch and persisted ownership, order type, price and quantity before submission. Working LIMIT/partially filled legs remain owned and reconcilable across restart. They are not an excuse to bypass pending-order admission globally.
 - If venue quantity step, minimum size/notional or maximum quantity cannot support the exact 25%/75% split, fail closed with a clear reason. Do not silently convert the split into a full-market order or invent target allocations.
 - The total split quantity is sized on `4 * size_step`, with each child's own price minimum and market/LIMIT maximum checked before reservation. Admitted margin/notional use the final quantized total under the existing conservative valuation. Route selection and sizing share one observation time; a delayed account/position read must not convert a split-sized total into a different order route.
-- Keep native SL and first-target automatic TP covering the full actual bot position, including later remainder fills. The selected automatic TP closes the FULL position at the first target; it is not a multi-target allocation scheme.
+- A posted entry band is read from the original source revision. Submit a full limit at the adverse edge rounded inward, never an uncapped market order. Venue price improvement can fill a marketable limit at a more favorable price. An explicit limit order keeps its limit throughout sizing and submission.
+- Keep native SL covering the entire live quantity. A single source target is the native TP; for multiple posted targets, reserve source TP1 booking for management and use only the final posted target as native full-residual TP. Persist the selected target, so restarts and existing position plans do not reinterpret the original list. An explicit stop-only setup has no synthetic TP.
 - Existing account-baseline exposure is not bot-owned entry exposure. Preserve its exclusion from bot admission, lifecycle accounting and protection ownership.
+- If a chart-equipped entry needs a target and neither the caption nor the chart supplies a readable one, send it for review. Do the same for unsupported candle-close stops; do not replace either price with a guess.
+- Resting limits receive their initial native protection on dispatcher readback after a proved fill. The order has no native stop until the dispatcher observes that fill and verifies the plan. A claimed protection placement is never replayed by lifecycle recovery.
 
 ## Source booking and CLOSE
 
@@ -23,9 +26,9 @@ positions already in profit; the rest finish `failed` with `not-in-profit` and o
 card. A barer target line ("TAKE PROFIT 1.2") is a target, never a half close. Past
 narration ("booked profits last week") is not an instruction.
 
-A message that names several symbols ("$WLD $BTC TP2 booked") yields one instruction per
-symbol, deduplicated independently by `(source_message_id, revision, symbol, action)`.
-Collapsing it to a single instruction previously dropped the whole message.
+A management clause that names several targets ("$WLD $BTC TP2 booked") yields one update per
+named symbol. Only symbols bound to a close instruction are closed; a recap of unrelated
+symbols never expands its scope. Actions deduplicate independently by `(source_message_id, revision, symbol, action)`.
 
 An owned close ("closed my $PUMP long will wait for momentum to settle") is an instruction even when the same line adds the author's next intention. The trailing clause is not a condition on the close; "wait" must not veto a close that already names its position (LIVE 2026-11-23, message #16585, 96 minutes and -1.26 USDT late).
 
@@ -38,7 +41,7 @@ After proved cancellation, read provider positions again. A fill can race cancel
 ### Action distinctions
 
 - `CLOSE`: after cancellation, close the freshly observed full position reduce-only and require flat readback.
-- `TP1_BOOKED`: preserve the existing explicit source TP1 policy: after cancellation, close half of the freshly observed position, confirm reduction, then request SL at remaining entry. This source-management policy is distinct from FULL-position automatic first-target TP; do not generalize it to other targets. The gateway fails closed when native SL replacement lacks a verified adapter.
+- `TP1_BOOKED`: after cancellation, close half of the freshly observed position, confirm reduction, then request SL at remaining entry. The final native target remains in place for the residual. The gateway fails closed when native SL replacement lacks a verified adapter.
 - `TP_BOOKED`: generic TP and later numbered TP booked/taken/hit messages cancel the remainder only. They do not authorize another allocation, a partial/full close or SL replacement. TP1-specific parsing takes precedence. Numbered TP labels are not trade symbols.
 - `SL_TO_ENTRY`: retains its existing stop-management behavior; it does not itself authorize cancellation of waiting entry. A symbol-less instruction enrolls one update per symbol whose newest dispatch is still `FILLED`/`PARTIALLY_FILLED`. A symbol that is already flat finishes `cancelled-flat`, never a false `failed` alert.
 

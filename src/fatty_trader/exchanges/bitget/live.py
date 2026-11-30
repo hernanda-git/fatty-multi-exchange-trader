@@ -186,12 +186,9 @@ class LiveIntentRecord:
             raise ValueError("ENTRY margin mode must be ISOLATED")
         if (self.planned_stop_loss is None) != (self.planned_take_profits is None):
             raise ValueError("ENTRY intent protection plan must be complete")
-        if self.planned_stop_loss is not None and (
-            not self.planned_take_profits
-            or any(
-                not price.is_finite() or price <= 0
-                for price in (self.planned_stop_loss, *self.planned_take_profits)
-            )
+        if self.planned_stop_loss is not None and any(
+            not price.is_finite() or price <= 0
+            for price in (self.planned_stop_loss, *(self.planned_take_profits or ()))
         ):
             raise ValueError("ENTRY planned protection prices must be finite positive")
         if self.order_type not in {"market", "limit"}:

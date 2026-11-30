@@ -1,12 +1,18 @@
+from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
 
 from fatty_trader.domain.enums import MarginMode
-from fatty_trader.exchanges.bitget.async_venue import BitgetPreflightSnapshot
+from fatty_trader.exchanges.bitget.async_venue import (
+    BitgetActivePositionSnapshot,
+    BitgetPreflightSnapshot,
+)
 from fatty_trader.exchanges.bitget.read_model import BitgetAccountState
-from fatty_trader.risk.sizing import SymbolMetadata
+from fatty_trader.execution.bitget_dispatch_repository import BitgetDispatch
+from fatty_trader.risk.sizing import MMTier, SymbolMetadata
 from fatty_trader.service import _bitget_dispatch_preflight
 
 
@@ -36,9 +42,43 @@ class Venue:
             current_price=Decimal("2.32"),
         )
 
-    async def preflight(self, symbol: str) -> BitgetPreflightSnapshot:
+    async def preflight(self, symbol: str, *, read_only: bool = False) -> BitgetPreflightSnapshot:
         assert symbol == "PENDLEUSDT"
         return self.snapshot
+
+    async def active_position_snapshot(self) -> BitgetActivePositionSnapshot:
+        return BitgetActivePositionSnapshot((), datetime.now(UTC))
+
+
+@pytest.mark.asyncio
+async def test_stop_only_preflight_preview_does_not_invent_a_take_profit() -> None:
+    venue = Venue("100")
+    venue.snapshot = replace(
+        venue.snapshot,
+        metadata=venue.snapshot.metadata.model_copy(
+            update={"mm_tiers": (MMTier(mmr=Decimal("0.005"), upper_bound_notional=None),)}
+        ),
+    )
+    dispatch = BitgetDispatch(
+        uuid4(),
+        "QUEUED",
+        "worker",
+        1,
+        "PENDLEUSDT",
+        "LONG",
+        Decimal("2.32"),
+        Decimal("2.25"),
+        (),
+        source_received_at=datetime.now(UTC),
+        source_text="$PENDLE longing here at daily support\nSL: 2.25",
+    )
+    preview = await _bitget_dispatch_preflight(
+        venue, {"BITGET_MAX_MARGIN_PER_TRADE_USDT": "1.1"}, preview_only=True
+    )(dispatch)
+
+    assert Decimal(preview["stop_loss"]) == Decimal("2.25")
+    assert preview["take_profit"] is None
+    assert dispatch.take_profits == ()
 
 
 @pytest.mark.asyncio

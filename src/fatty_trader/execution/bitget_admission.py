@@ -23,8 +23,8 @@ def normalized_protection_prices(
 ) -> tuple[Decimal, tuple[Decimal, ...]]:
     """Validate the executable tick prices, without changing the source signal."""
     prices = (entry, canonical_entry, stop_loss, *take_profits, price_tick)
-    if not take_profits or any(not price.is_finite() or price <= 0 for price in prices):
-        raise ValueError("protection prices must be finite positive with take profits")
+    if any(not price.is_finite() or price <= 0 for price in prices):
+        raise ValueError("protection prices must be finite positive")
     rounded_entries = (
         round_price_to_tick(entry, price_tick),
         round_price_to_tick(canonical_entry, price_tick),
@@ -63,11 +63,11 @@ class BitgetEntrySubmission:
             value = getattr(self, field)
             if not value.is_finite() or value <= 0:
                 raise ValueError(f"{field} must be a finite positive Decimal")
-        if not self.planned_take_profits or any(
+        if any(
             not price.is_finite() or price <= 0
             for price in (self.planned_stop_loss, *self.planned_take_profits)
         ):
-            raise ValueError("planned protection prices must be finite positive with take profits")
+            raise ValueError("planned protection prices must be finite positive")
         if isinstance(self.effective_leverage, bool) or self.effective_leverage < 1:
             raise ValueError("effective_leverage must be a positive integer")
         normalized_mode = self.margin_mode.upper().strip()

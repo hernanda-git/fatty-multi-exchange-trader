@@ -22,7 +22,8 @@ async def test_dispatch_loop_waits_for_full_recovery_and_always_closes(monkeypat
         recovery_ready = False
         recovery_issues = ("historical-unresolved",)
 
-        async def recover_entry_lifecycles(self):
+        async def recover_entry_lifecycles(self, *, protect_resting_fills=False):
+            assert protect_resting_fills
             events.append("recover")
             if error:
                 raise error
@@ -78,7 +79,8 @@ async def test_dispatcher_keeps_reconciling_pending_fills_without_admitting_when
         recovery_ready = False
         recovery_issues = ("pending-fill-unconfirmed",)
 
-        async def recover_entry_lifecycles(self):
+        async def recover_entry_lifecycles(self, *, protect_resting_fills=False):
+            assert protect_resting_fills
             events.append("recover")
             self.recovery_ready = events.count("recover") == 2
 

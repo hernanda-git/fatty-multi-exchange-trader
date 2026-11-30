@@ -172,11 +172,17 @@ def native_position_owner(
             protection_root = root.get("protection_root_oid") or root["client_order_id"]
             sl_oid = (root.get("stop_mutation_root_oid") or protection_root) + "-sl"
             tp_oid = protection_root + "-tp"
+            targets = root.get("planned_take_profits")
+            if isinstance(targets, str):
+                targets = json.loads(targets)
+            stop_only = targets == [] and root.get("active_take_profit_price") is None
             identities = []
             for identifier, oid, plan_type, leg in (
                 (position.get("stopLossId"), sl_oid, "pos_loss", "stopLoss"),
                 (position.get("takeProfitId"), tp_oid, "pos_profit", "stopSurplus"),
             ):
+                if leg == "stopSurplus" and stop_only and not identifier:
+                    continue
                 matches = [
                     plan
                     for plan in plans
@@ -2662,7 +2668,6 @@ class SnapshotCollector:
                 stop = intent.get("active_stop_loss_price") or intent.get("planned_stop_loss")
                 if (
                     not stop
-                    or not targets
                     or not intent.get("provider_order_id")
                     or not intent.get("provider_fill_ids")
                     or any(
@@ -2686,10 +2691,10 @@ class SnapshotCollector:
                     hold_side="buy" if position["holdSide"] == "long" else "sell",
                     quantity=Decimal(owner["quantity"]),
                     stop_loss=Decimal(str(stop)),
-                    take_profit=Decimal(str(targets[0])),
+                    take_profit=Decimal(str(targets[0])) if targets else None,
                     stop_loss_client_oid=(intent.get("stop_mutation_root_oid") or protection_root)
                     + "-sl",
-                    take_profit_client_oid=protection_root + "-tp",
+                    take_profit_client_oid=protection_root + "-tp" if targets else None,
                 )
                 report = await confirm_native_protection(
                     read_position, read_plans, expectation=expectation
